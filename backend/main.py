@@ -1,0 +1,833 @@
+"""Bullet Adapt Engine - FastAPI backend with staged pipeline."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Response, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+
+from models import (
+    ProjectConfig,
+    ProjectCreate,
+    UploadVideosRequest,
+)
+from processor import FORMATS, VideoProcessor
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+BASE_DIR = Path.home() / "BulletAdapt"
+PROJECTS_DIR = BASE_DIR / "projects"
+PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
+logger = logging.getLogger("adapt.api")
+
+# ---------------------------------------------------------------------------
+# App
+# ---------------------------------------------------------------------------
+
+app = FastAPI(title="Bullet Adapt Engine", version="0.2.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# In-memory stage status:  { project_id: { video_stem: { stage: "idle"|"running"|"done"|"error", error? } } }
+pipeline_status: dict[str, dict[str, dict]] = {}
+
+processor = VideoProcessor()
+
+
+def _parse_srt(srt_path: str) -> list[dict]:
+    """Parse an SRT file into list of {start, end, text} dicts."""
+    import re
+
+    def _ts_to_sec(ts: str) -> float:
+        ts = ts.strip().replace(",", ".")
+        parts = ts.split(":")
+        return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+
+    with open(srt_path, "r", encoding="utf-8") as f:
+        content = f.read()
+
+    segments = []
+    blocks = re.split(r"\n\s*\n", content.strip())
+    for block in blocks:
+        lines = block.strip().split("\n")
+        if len(lines) < 2:
+            continue
+        # Find the timestamp line
+        ts_line = None
+        text_lines = []
+        for line in lines:
+            if "-->" in line:
+                ts_line = line
+            elif ts_line is not None:
+                text_lines.append(line.strip())
+        if ts_line and text_lines:
+            parts = ts_line.split("-->")
+            start = _ts_to_sec(parts[0])
+            end = _ts_to_sec(parts[1])
+            text = " ".join(text_lines)
+            if text:
+                segments.append({"start": start, "end": end, "text": text})
+
+    return segments
+
+STAGES = ["adapt", "subtitle", "subtitle_burn", "logo", "burn"]
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _project_dir(project_id: str) -> Path:
+    return PROJECTS_DIR / project_id
+
+
+def _config_path(project_id: str) -> Path:
+    return _project_dir(project_id) / "project_config.json"
+
+
+def _load_project(project_id: str) -> ProjectConfig:
+    path = _config_path(project_id)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Project not found")
+    with open(path) as f:
+        return ProjectConfig(**json.load(f))
+
+
+def _save_project(config: ProjectConfig) -> None:
+    d = _project_dir(config.id)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "input_videos").mkdir(exist_ok=True)
+    (d / "outputs").mkdir(exist_ok=True)
+    (d / "assets").mkdir(exist_ok=True)
+    with open(_config_path(config.id), "w") as f:
+        json.dump(config.model_dump(), f, indent=2)
+
+
+def _list_projects() -> list[ProjectConfig]:
+    projects: list[ProjectConfig] = []
+    if not PROJECTS_DIR.exists():
+        return projects
+    for child in sorted(PROJECTS_DIR.iterdir()):
+        cfg = child / "project_config.json"
+        if cfg.is_file():
+            with open(cfg) as f:
+                try:
+                    projects.append(ProjectConfig(**json.load(f)))
+                except Exception:
+                    pass
+    return projects
+
+
+def _stage_dir(project_id: str, video_stem: str, stage: str) -> Path:
+    """Each stage outputs to: outputs/<video_stem>/stages/<stage>/"""
+    d = _project_dir(project_id) / "outputs" / video_stem / "stages" / stage
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _get_video_pipeline_status(project_id: str, video_stem: str) -> dict:
+    """Get the pipeline status for a single video."""
+    proj_status = pipeline_status.get(project_id, {})
+    vs = proj_status.get(video_stem, {})
+
+    result = {}
+    for stage in STAGES:
+        stage_info = vs.get(stage, {})
+        state = stage_info.get("state", "idle")
+
+        # Check if output files exist for completed stages
+        if state == "idle":
+            stage_out = _project_dir(project_id) / "outputs" / video_stem / "stages" / stage
+            if stage == "subtitle":
+                # Subtitle stage: check SRT exists and approval status
+                srt_file = _project_dir(project_id) / "outputs" / video_stem / "stages" / "_work" / "subtitles.srt"
+                approval_file = _project_dir(project_id) / "outputs" / video_stem / "stages" / "_work" / "_approved"
+                if srt_file.exists():
+                    state = "approved" if approval_file.exists() else "awaiting_approval"
+            elif stage_out.exists() and any(stage_out.glob("*.mp4")):
+                state = "done"
+
+        result[stage] = {
+            "state": state,
+            "error": stage_info.get("error"),
+            "progress": stage_info.get("progress", 1.0 if state in ("done", "approved") else 0.0),
+            "done_formats": stage_info.get("done_formats", []),
+            "formats": {},
+        }
+
+        # List available format previews for this stage
+        stage_out = _project_dir(project_id) / "outputs" / video_stem / "stages" / stage
+        if stage_out.exists():
+            for f in stage_out.iterdir():
+                if f.suffix == ".mp4":
+                    result[stage]["formats"][f.stem] = {
+                        "size_mb": round(f.stat().st_size / (1024 * 1024), 1),
+                    }
+
+    # Also check final output
+    final_dir = _project_dir(project_id) / "outputs" / video_stem / "final"
+    result["final"] = {"formats": {}}
+    if final_dir.exists():
+        for f in final_dir.iterdir():
+            if f.suffix == ".mp4":
+                result["final"]["formats"][f.stem] = {
+                    "size_mb": round(f.stat().st_size / (1024 * 1024), 1),
+                }
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Routes: Projects CRUD
+# ---------------------------------------------------------------------------
+
+@app.post("/projects", status_code=201)
+async def create_project(body: ProjectCreate) -> ProjectConfig:
+    config = ProjectConfig(project_name=body.name, description=body.description)
+    _save_project(config)
+    logger.info("Created project %s (%s)", config.id, config.project_name)
+    return config
+
+
+@app.get("/projects")
+async def list_projects() -> list[ProjectConfig]:
+    return _list_projects()
+
+
+@app.get("/projects/{project_id}")
+async def get_project(project_id: str) -> dict:
+    config = _load_project(project_id)
+    # Build per-video pipeline status
+    videos_status = {}
+    for vpath in config.input_videos:
+        stem = Path(vpath).stem
+        videos_status[stem] = _get_video_pipeline_status(project_id, stem)
+    return {"project": config.model_dump(), "pipeline": videos_status}
+
+
+@app.delete("/projects/{project_id}", status_code=204, response_class=Response)
+async def delete_project(project_id: str):
+    d = _project_dir(project_id)
+    if not d.exists():
+        raise HTTPException(status_code=404, detail="Project not found")
+    shutil.rmtree(d, ignore_errors=True)
+    pipeline_status.pop(project_id, None)
+    logger.info("Deleted project %s", project_id)
+
+
+# ---------------------------------------------------------------------------
+# Routes: File uploads
+# ---------------------------------------------------------------------------
+
+@app.post("/projects/{project_id}/upload-videos")
+async def upload_videos(project_id: str, body: UploadVideosRequest) -> dict:
+    config = _load_project(project_id)
+    added = 0
+    for p in body.paths:
+        if p not in config.input_videos:
+            config.input_videos.append(p)
+            added += 1
+    _save_project(config)
+    return {"added": added, "total": len(config.input_videos)}
+
+
+@app.post("/projects/{project_id}/upload-video-files")
+async def upload_video_files(project_id: str, files: list[UploadFile]) -> dict:
+    config = _load_project(project_id)
+    input_dir = _project_dir(project_id) / "input_videos"
+    input_dir.mkdir(exist_ok=True)
+    added = 0
+    for file in files:
+        filename = file.filename or f"video_{added}.mp4"
+        dest = input_dir / filename
+        with open(dest, "wb") as f:
+            content = await file.read()
+            f.write(content)
+        dest_str = str(dest)
+        if dest_str not in config.input_videos:
+            config.input_videos.append(dest_str)
+            added += 1
+    _save_project(config)
+    return {"added": added, "total": len(config.input_videos)}
+
+
+@app.post("/projects/{project_id}/upload-asset")
+async def upload_asset(project_id: str, type: str, file: UploadFile) -> dict:
+    config = _load_project(project_id)
+    assets_dir = _project_dir(project_id) / "assets"
+    assets_dir.mkdir(exist_ok=True)
+
+    ext = Path(file.filename or "file").suffix or ".bin"
+    filename_map = {
+        "bullet_logo": f"bullet_logo{ext}",
+        "show_logo": f"show_logo{ext}",
+        "transition": f"transition{ext}",
+        "outro_vertical": f"outro_1080x1920{ext}",
+        "outro_square": f"outro_1080x1080{ext}",
+        "outro_portrait_alt": f"outro_1200x1500{ext}",
+        "outro_landscape": f"outro_1920x1080{ext}",
+    }
+
+    if type not in filename_map:
+        raise HTTPException(status_code=400, detail=f"Invalid asset type: {type}")
+
+    dest = assets_dir / filename_map[type]
+    with open(dest, "wb") as f:
+        content = await file.read()
+        f.write(content)
+
+    dest_str = str(dest)
+    if type == "bullet_logo":
+        config.logos.bullet = dest_str
+    elif type == "show_logo":
+        config.logos.show = dest_str
+    elif type == "transition":
+        config.transition_audio = dest_str
+    elif type.startswith("outro_"):
+        fmt = type.replace("outro_", "")
+        setattr(config.outros, fmt, dest_str)
+
+    _save_project(config)
+    return {"path": dest_str, "type": type}
+
+
+# ---------------------------------------------------------------------------
+# Routes: Staged Pipeline
+# ---------------------------------------------------------------------------
+
+# NOTE: /all route MUST be before /{stage} to avoid "all" matching as a stage name
+@app.post("/projects/{project_id}/pipeline/{video_index}/all")
+async def run_all_stages(project_id: str, video_index: int) -> dict:
+    """Run all stages sequentially for a video (skips subtitle edit step)."""
+    config = _load_project(project_id)
+    if video_index < 0 or video_index >= len(config.input_videos):
+        raise HTTPException(status_code=400, detail="Invalid video index")
+
+    video_path = config.input_videos[video_index]
+    video_stem = Path(video_path).stem
+    pipeline_status.setdefault(project_id, {}).setdefault(video_stem, {})
+
+    for stage in STAGES:
+        pipeline_status[project_id][video_stem][stage] = {"state": "running"}
+
+    asyncio.create_task(_run_all_stages_async(project_id, config, video_path, video_stem))
+    return {"message": f"Full pipeline started for {video_stem}"}
+
+
+@app.post("/projects/{project_id}/pipeline/{video_index}/{stage}")
+async def run_stage(project_id: str, video_index: int, stage: str) -> dict:
+    """Run a single pipeline stage for one video. Runs in background."""
+    if stage not in STAGES:
+        raise HTTPException(status_code=400, detail=f"Invalid stage: {stage}. Must be one of {STAGES}")
+
+    config = _load_project(project_id)
+    if video_index < 0 or video_index >= len(config.input_videos):
+        raise HTTPException(status_code=400, detail="Invalid video index")
+
+    video_path = config.input_videos[video_index]
+    video_stem = Path(video_path).stem
+
+    # Check prerequisite stages
+    stage_idx = STAGES.index(stage)
+    if stage_idx > 0:
+        prev_stage = STAGES[stage_idx - 1]
+        prev_dir = _project_dir(project_id) / "outputs" / video_stem / "stages" / prev_stage
+
+        if prev_stage == "subtitle":
+            # Subtitle stage produces SRT, needs approval before burn
+            srt_file = _project_dir(project_id) / "outputs" / video_stem / "stages" / "_work" / "subtitles.srt"
+            approval_file = _project_dir(project_id) / "outputs" / video_stem / "stages" / "_work" / "_approved"
+            if not srt_file.exists():
+                raise HTTPException(status_code=400, detail="Subtitle stage must be completed first")
+            if not approval_file.exists():
+                raise HTTPException(status_code=400, detail="Subtitles must be approved before burning")
+        elif not prev_dir.exists() or not any(prev_dir.glob("*.mp4")):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Previous stage '{prev_stage}' must be completed first"
+            )
+
+    # Update status
+    pipeline_status.setdefault(project_id, {}).setdefault(video_stem, {})
+    pipeline_status[project_id][video_stem][stage] = {"state": "running"}
+
+    asyncio.create_task(_run_stage_async(project_id, config, video_path, video_stem, stage))
+    return {"message": f"Stage '{stage}' started for {video_stem}", "stage": stage}
+
+
+@app.get("/projects/{project_id}/pipeline/{video_stem}")
+async def get_video_status(project_id: str, video_stem: str) -> dict:
+    """Get pipeline status for a single video."""
+    _load_project(project_id)
+    return _get_video_pipeline_status(project_id, video_stem)
+
+
+@app.get("/projects/{project_id}/preview/{video_stem}/{stage}/{format_name}")
+async def get_stage_preview(project_id: str, video_stem: str, stage: str, format_name: str):
+    """Serve a stage output for preview."""
+    _load_project(project_id)
+    if stage == "final":
+        output_path = _project_dir(project_id) / "outputs" / video_stem / "final" / f"{format_name}.mp4"
+    else:
+        output_path = _project_dir(project_id) / "outputs" / video_stem / "stages" / stage / f"{format_name}.mp4"
+    if not output_path.exists():
+        raise HTTPException(status_code=404, detail="Preview not found")
+    return FileResponse(str(output_path), media_type="video/mp4", filename=f"{video_stem}_{stage}_{format_name}.mp4")
+
+
+@app.get("/projects/{project_id}/subtitles/{video_stem}")
+async def get_subtitles(project_id: str, video_stem: str) -> dict:
+    """Get the generated SRT content for editing."""
+    _load_project(project_id)
+    srt_path = _project_dir(project_id) / "outputs" / video_stem / "stages" / "_work" / "subtitles.srt"
+    if not srt_path.exists():
+        raise HTTPException(status_code=404, detail="Subtitles not generated yet. Run the subtitle stage first.")
+    content = srt_path.read_text(encoding="utf-8")
+    return {"srt": content, "video": video_stem}
+
+
+@app.put("/projects/{project_id}/subtitles/{video_stem}")
+async def save_subtitles(project_id: str, video_stem: str, body: dict) -> dict:
+    """Save edited SRT content."""
+    _load_project(project_id)
+    srt_content = body.get("srt", "")
+    if not srt_content.strip():
+        raise HTTPException(status_code=400, detail="SRT content cannot be empty")
+    srt_path = _project_dir(project_id) / "outputs" / video_stem / "stages" / "_work" / "subtitles.srt"
+    srt_path.parent.mkdir(parents=True, exist_ok=True)
+    srt_path.write_text(srt_content, encoding="utf-8")
+    return {"message": "Subtitles saved", "video": video_stem}
+
+
+@app.post("/projects/{project_id}/subtitles/{video_stem}/approve")
+async def approve_subtitles(project_id: str, video_stem: str) -> dict:
+    """Approve subtitles and mark as ready for burning."""
+    _load_project(project_id)
+    srt_path = _project_dir(project_id) / "outputs" / video_stem / "stages" / "_work" / "subtitles.srt"
+    if not srt_path.exists():
+        raise HTTPException(status_code=400, detail="No subtitles to approve")
+
+    # Write approval marker
+    approval_path = _project_dir(project_id) / "outputs" / video_stem / "stages" / "_work" / "_approved"
+    approval_path.write_text("approved")
+
+    # Update in-memory status
+    pipeline_status.setdefault(project_id, {}).setdefault(video_stem, {})
+    pipeline_status[project_id][video_stem]["subtitle"] = {"state": "approved"}
+
+    return {"message": "Subtitles approved", "video": video_stem}
+
+
+@app.post("/projects/{project_id}/pipeline/{video_index}/continue")
+async def continue_pipeline(project_id: str, video_index: int) -> dict:
+    """Continue the pipeline from subtitle_burn after subtitle approval."""
+    config = _load_project(project_id)
+    if video_index < 0 or video_index >= len(config.input_videos):
+        raise HTTPException(status_code=400, detail="Invalid video index")
+
+    video_path = config.input_videos[video_index]
+    video_stem = Path(video_path).stem
+
+    # Check subtitles are approved
+    approval_path = _project_dir(project_id) / "outputs" / video_stem / "stages" / "_work" / "_approved"
+    if not approval_path.exists():
+        raise HTTPException(status_code=400, detail="Subtitles must be approved first")
+
+    pipeline_status.setdefault(project_id, {}).setdefault(video_stem, {})
+    remaining = ["subtitle_burn", "logo", "burn"]
+    for stage in remaining:
+        pipeline_status[project_id][video_stem][stage] = {"state": "running"}
+
+    asyncio.create_task(_run_remaining_stages(project_id, config, video_path, video_stem, remaining))
+    return {"message": f"Continuing pipeline for {video_stem}"}
+
+
+# ---------------------------------------------------------------------------
+# Stage execution
+# ---------------------------------------------------------------------------
+
+async def _run_stage_async(
+    project_id: str,
+    config: ProjectConfig,
+    video_path: str,
+    video_stem: str,
+    stage: str,
+) -> None:
+    """Execute a single pipeline stage in a thread."""
+    try:
+        await asyncio.get_event_loop().run_in_executor(
+            None,
+            _run_stage_sync,
+            project_id, config, video_path, video_stem, stage,
+        )
+        pipeline_status[project_id][video_stem][stage] = {"state": "done"}
+        logger.info("Stage '%s' done for %s", stage, video_stem)
+    except Exception as exc:
+        logger.exception("Stage '%s' failed for %s", stage, video_stem)
+        pipeline_status[project_id][video_stem][stage] = {"state": "error", "error": str(exc)}
+
+
+def _update_stage_progress(project_id: str, video_stem: str, stage: str, fmt_done: str):
+    """Update in-memory status with per-format progress."""
+    ps = pipeline_status.get(project_id, {}).get(video_stem, {}).get(stage, {})
+    done_fmts = ps.get("done_formats", [])
+    if fmt_done not in done_fmts:
+        done_fmts.append(fmt_done)
+    ps["done_formats"] = done_fmts
+    ps["progress"] = len(done_fmts) / len(FORMATS)
+    pipeline_status.setdefault(project_id, {}).setdefault(video_stem, {})[stage] = ps
+
+
+def _run_stage_sync(
+    project_id: str,
+    config: ProjectConfig,
+    video_path: str,
+    video_stem: str,
+    stage: str,
+) -> None:
+    """Run one stage for all 4 formats."""
+    config_dict = config.model_dump()
+    stage_out = str(_stage_dir(project_id, video_stem, stage))
+
+    # Update progress as we go
+    fmt_list = list(FORMATS.keys())
+
+    for fmt_name, dims in FORMATS.items():
+        w, h = dims["width"], dims["height"]
+
+        if stage == "adapt":
+            processor.crop_video(video_path, w, h, stage_out, output_name=f"{fmt_name}.mp4")
+            _update_stage_progress(project_id, video_stem, stage, fmt_name)
+
+        elif stage == "subtitle":
+            # Stage 2: Generate SRT (transcribe only, no burning yet)
+            # Only need to do this once, not per format
+            work_dir = str(_stage_dir(project_id, video_stem, "_work"))
+            os.makedirs(work_dir, exist_ok=True)
+            srt_path = os.path.join(work_dir, "subtitles.srt")
+            if not os.path.exists(srt_path):
+                audio = processor.extract_audio(video_path, work_dir)
+                subtitle_data = processor.transcribe_audio(audio)
+                processor.generate_srt(subtitle_data, work_dir)
+            # Mark done by creating a marker file
+            marker = os.path.join(stage_out, "_srt_ready")
+            with open(marker, "w") as f:
+                f.write(srt_path)
+            return  # Done — one SRT for all formats, no per-format output
+
+        elif stage == "subtitle_burn":
+            # Stage 3: Burn subtitles from (possibly edited) SRT into all formats
+            work_dir = str(_stage_dir(project_id, video_stem, "_work"))
+            srt_path = os.path.join(work_dir, "subtitles.srt")
+            if not os.path.exists(srt_path):
+                raise RuntimeError("SRT file not found. Run subtitle stage first.")
+
+            prev = str(_stage_dir(project_id, video_stem, "adapt") / f"{fmt_name}.mp4")
+            if not os.path.exists(prev):
+                raise RuntimeError(f"Adapt output missing for {fmt_name}")
+
+            # Parse SRT back to segments for ASS generation
+            subtitle_data = _parse_srt(srt_path)
+            ass_path = processor.generate_ass_subtitle(subtitle_data, w, h, work_dir)
+            processor.burn_subtitles(prev, ass_path, stage_out, output_name=f"{fmt_name}.mp4")
+            _update_stage_progress(project_id, video_stem, stage, fmt_name)
+
+        elif stage == "logo":
+            prev_stage = "subtitle_burn"
+            prev = str(_stage_dir(project_id, video_stem, prev_stage) / f"{fmt_name}.mp4")
+            if not os.path.exists(prev):
+                raise RuntimeError(f"Subtitle burn output missing for {fmt_name}")
+
+            logos = config_dict.get("logos", {})
+            result = processor.overlay_logos(
+                prev, logos.get("bullet"), logos.get("show"), w, h, stage_out,
+                output_name=f"{fmt_name}.mp4",
+            )
+            if result == prev:
+                shutil.copy2(prev, os.path.join(stage_out, f"{fmt_name}.mp4"))
+            _update_stage_progress(project_id, video_stem, stage, fmt_name)
+
+        elif stage == "burn":
+            # Stage 4: Chime + outro → final
+            prev = str(_stage_dir(project_id, video_stem, "logo") / f"{fmt_name}.mp4")
+            if not os.path.exists(prev):
+                raise RuntimeError(f"Logo output missing for {fmt_name}")
+
+            final_dir = str(_project_dir(project_id) / "outputs" / video_stem / "final")
+            os.makedirs(final_dir, exist_ok=True)
+            work_dir = str(_stage_dir(project_id, video_stem, f"_work_burn_{fmt_name}"))
+            os.makedirs(work_dir, exist_ok=True)
+
+            current = prev
+            # Add chime before outro
+            current = processor.add_chime(current, work_dir)
+            # Append outro (with audio preserved)
+            outros = config_dict.get("outros", {})
+            outro_path = outros.get(fmt_name)
+            current = processor.append_outro(current, outro_path, work_dir)
+
+            final_path = os.path.join(final_dir, f"{fmt_name}.mp4")
+            if current != prev:
+                shutil.move(current, final_path)
+            else:
+                shutil.copy2(current, final_path)
+
+            # Also put in stage dir for consistency
+            shutil.copy2(final_path, os.path.join(stage_out, f"{fmt_name}.mp4"))
+            _update_stage_progress(project_id, video_stem, stage, fmt_name)
+
+
+async def _run_all_stages_async(
+    project_id: str,
+    config: ProjectConfig,
+    video_path: str,
+    video_stem: str,
+) -> None:
+    """Run adapt + subtitle, then PAUSE for approval."""
+    pre_approval = ["adapt", "subtitle"]
+    for stage in pre_approval:
+        pipeline_status[project_id][video_stem][stage] = {"state": "running"}
+        try:
+            await asyncio.get_event_loop().run_in_executor(
+                None,
+                _run_stage_sync,
+                project_id, config, video_path, video_stem, stage,
+            )
+            if stage == "subtitle":
+                pipeline_status[project_id][video_stem][stage] = {"state": "awaiting_approval"}
+            else:
+                pipeline_status[project_id][video_stem][stage] = {"state": "done"}
+            logger.info("Stage '%s' done for %s", stage, video_stem)
+        except Exception as exc:
+            logger.exception("Stage '%s' failed for %s", stage, video_stem)
+            pipeline_status[project_id][video_stem][stage] = {"state": "error", "error": str(exc)}
+            return
+    # Reset remaining stages to idle (they wait for approval)
+    for stage in ["subtitle_burn", "logo", "burn"]:
+        pipeline_status[project_id][video_stem][stage] = {"state": "idle"}
+    logger.info("Pipeline paused for subtitle approval: %s", video_stem)
+
+
+async def _run_remaining_stages(
+    project_id: str,
+    config: ProjectConfig,
+    video_path: str,
+    video_stem: str,
+    stages: list[str],
+) -> None:
+    """Run remaining stages after subtitle approval."""
+    for stage in stages:
+        pipeline_status[project_id][video_stem][stage] = {"state": "running"}
+        try:
+            await asyncio.get_event_loop().run_in_executor(
+                None,
+                _run_stage_sync,
+                project_id, config, video_path, video_stem, stage,
+            )
+            pipeline_status[project_id][video_stem][stage] = {"state": "done"}
+            logger.info("Stage '%s' done for %s", stage, video_stem)
+        except Exception as exc:
+            logger.exception("Stage '%s' failed for %s", stage, video_stem)
+            pipeline_status[project_id][video_stem][stage] = {"state": "error", "error": str(exc)}
+            break
+
+
+# ---------------------------------------------------------------------------
+# Quick Subtitle Mode (standalone, no project)
+# ---------------------------------------------------------------------------
+
+QUICK_DIR = BASE_DIR / "quick"
+QUICK_DIR.mkdir(parents=True, exist_ok=True)
+
+# In-memory status for quick jobs: { job_id: { state, step, error, formats } }
+quick_status: dict[str, dict] = {}
+
+
+@app.post("/quick/upload")
+async def quick_upload(file: UploadFile) -> dict:
+    """Upload a video for quick subtitle mode. Returns a job_id."""
+    import uuid
+    job_id = uuid.uuid4().hex[:12]
+    job_dir = QUICK_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    filename = file.filename or "video.mp4"
+    dest = job_dir / filename
+    with open(dest, "wb") as f:
+        content = await file.read()
+        f.write(content)
+
+    # Save metadata
+    meta = {"video_path": str(dest), "filename": filename, "stem": Path(filename).stem}
+    with open(job_dir / "meta.json", "w") as f:
+        json.dump(meta, f)
+
+    quick_status[job_id] = {"state": "uploaded", "step": None, "error": None, "formats": {}}
+    return {"job_id": job_id, "filename": filename}
+
+
+@app.post("/quick/{job_id}/transcribe")
+async def quick_transcribe(job_id: str) -> dict:
+    """Transcribe the uploaded video (adapt + generate SRT)."""
+    job_dir = QUICK_DIR / job_id
+    meta_path = job_dir / "meta.json"
+    if not meta_path.exists():
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    with open(meta_path) as f:
+        meta = json.load(f)
+
+    quick_status[job_id] = {"state": "processing", "step": "transcribing", "error": None, "formats": {}}
+
+    asyncio.create_task(_quick_transcribe(job_id, meta["video_path"], job_dir))
+    return {"message": "Transcription started"}
+
+
+async def _quick_transcribe(job_id: str, video_path: str, job_dir: Path) -> None:
+    try:
+        work_dir = str(job_dir / "work")
+        os.makedirs(work_dir, exist_ok=True)
+
+        # Extract audio and transcribe
+        audio = await asyncio.get_event_loop().run_in_executor(
+            None, processor.extract_audio, video_path, work_dir)
+        subtitle_data = await asyncio.get_event_loop().run_in_executor(
+            None, processor.transcribe_audio, audio)
+        await asyncio.get_event_loop().run_in_executor(
+            None, processor.generate_srt, subtitle_data, work_dir)
+
+        quick_status[job_id] = {"state": "awaiting_approval", "step": "transcribed", "error": None, "formats": {}}
+        logger.info("Quick transcription done for %s", job_id)
+    except Exception as exc:
+        logger.exception("Quick transcription failed for %s", job_id)
+        quick_status[job_id] = {"state": "error", "step": "transcribing", "error": str(exc), "formats": {}}
+
+
+@app.get("/quick/{job_id}/status")
+async def quick_get_status(job_id: str) -> dict:
+    job_dir = QUICK_DIR / job_id
+    if not job_dir.exists():
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    status = quick_status.get(job_id, {"state": "unknown", "step": None, "error": None, "formats": {}})
+
+    # Check for output files
+    output_dir = job_dir / "output"
+    formats = {}
+    if output_dir.exists():
+        for f in output_dir.iterdir():
+            if f.suffix == ".mp4":
+                formats[f.stem] = {"size_mb": round(f.stat().st_size / (1024 * 1024), 1)}
+    status["formats"] = formats
+    return status
+
+
+@app.get("/quick/{job_id}/subtitles")
+async def quick_get_subtitles(job_id: str) -> dict:
+    srt_path = QUICK_DIR / job_id / "work" / "subtitles.srt"
+    if not srt_path.exists():
+        raise HTTPException(status_code=404, detail="Subtitles not ready")
+    return {"srt": srt_path.read_text(encoding="utf-8")}
+
+
+@app.put("/quick/{job_id}/subtitles")
+async def quick_save_subtitles(job_id: str, body: dict) -> dict:
+    srt_content = body.get("srt", "")
+    if not srt_content.strip():
+        raise HTTPException(status_code=400, detail="Empty SRT")
+    srt_path = QUICK_DIR / job_id / "work" / "subtitles.srt"
+    srt_path.parent.mkdir(parents=True, exist_ok=True)
+    srt_path.write_text(srt_content, encoding="utf-8")
+    return {"message": "Saved"}
+
+
+@app.post("/quick/{job_id}/burn")
+async def quick_burn(job_id: str) -> dict:
+    """Burn subtitles into all 4 formats (center crop, no face tracking)."""
+    job_dir = QUICK_DIR / job_id
+    meta_path = job_dir / "meta.json"
+    if not meta_path.exists():
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    srt_path = job_dir / "work" / "subtitles.srt"
+    if not srt_path.exists():
+        raise HTTPException(status_code=400, detail="No subtitles to burn")
+
+    with open(meta_path) as f:
+        meta = json.load(f)
+
+    quick_status[job_id] = {"state": "processing", "step": "burning", "error": None, "formats": {}}
+    asyncio.create_task(_quick_burn(job_id, meta["video_path"], job_dir))
+    return {"message": "Burning started"}
+
+
+async def _quick_burn(job_id: str, video_path: str, job_dir: Path) -> None:
+    try:
+        work_dir = str(job_dir / "work")
+        srt_path = os.path.join(work_dir, "subtitles.srt")
+        output_dir = str(job_dir / "output")
+        os.makedirs(output_dir, exist_ok=True)
+
+        subtitle_data = _parse_srt(srt_path)
+
+        for fmt_name, dims in FORMATS.items():
+            w, h = dims["width"], dims["height"]
+            fmt_work = os.path.join(work_dir, fmt_name)
+            os.makedirs(fmt_work, exist_ok=True)
+
+            quick_status[job_id]["step"] = f"burning_{fmt_name}"
+
+            # Crop (center, no face tracking for speed)
+            cropped = await asyncio.get_event_loop().run_in_executor(
+                None, processor.crop_video, video_path, w, h, fmt_work, "cropped.mp4", False)
+
+            # Generate ASS and burn
+            ass_path = await asyncio.get_event_loop().run_in_executor(
+                None, processor.generate_ass_subtitle, subtitle_data, w, h, fmt_work)
+            burned = await asyncio.get_event_loop().run_in_executor(
+                None, processor.burn_subtitles, cropped, ass_path, fmt_work, "burned.mp4")
+
+            final = os.path.join(output_dir, f"{fmt_name}.mp4")
+            shutil.move(burned, final)
+
+        quick_status[job_id] = {"state": "done", "step": "complete", "error": None, "formats": {}}
+        logger.info("Quick burn done for %s", job_id)
+    except Exception as exc:
+        logger.exception("Quick burn failed for %s", job_id)
+        quick_status[job_id] = {"state": "error", "step": "burning", "error": str(exc), "formats": {}}
+
+
+@app.get("/quick/{job_id}/download/{format_name}")
+async def quick_download(job_id: str, format_name: str):
+    output_path = QUICK_DIR / job_id / "output" / f"{format_name}.mp4"
+    if not output_path.exists():
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(str(output_path), media_type="video/mp4", filename=f"{format_name}.mp4")
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("main:app", host="127.0.0.1", port=8420, reload=True)

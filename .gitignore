@@ -1,0 +1,10 @@
+node_modules/
+dist/
+target/
+__pycache__/
+*.pyc
+.DS_Store
+*.egg-info/
+*.wav
+!backend/assets/chime.wav
+src-tauri/target/
