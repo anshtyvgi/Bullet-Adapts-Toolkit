@@ -1569,3 +1569,77 @@
 .quick-download-card strong {
   font-size: 16px;
 }
+
+/* ============================================
+   SRT Studio
+   ============================================ */
+
+.srt-studio {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 32px 32px 64px;
+}
+
+.srt-create-bar {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+
+.srt-create-bar .input {
+  max-width: 300px;
+}
+
+.srt-video-list {
+  margin-top: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.srt-video-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 16px;
+  background: #141414;
+  border: 1px solid #262626;
+  border-radius: 10px;
+  transition: border-color 0.15s ease;
+}
+
+.srt-video-row:hover {
+  border-color: #333;
+}
+
+.srt-video-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  color: #a1a1aa;
+}
+
+.srt-video-info .video-name {
+  font-size: 14px;
+  font-weight: 500;
+  color: #fafafa;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.srt-video-status {
+  flex-shrink: 0;
+}
+
+.srt-video-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.srt-video-actions a {
+  text-decoration: none;
+}

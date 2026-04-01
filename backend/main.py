@@ -824,6 +824,217 @@ async def quick_download(job_id: str, format_name: str):
 
 
 # ---------------------------------------------------------------------------
+# SRT Studio — Multi-video parallel SRT workspace
+# ---------------------------------------------------------------------------
+
+SRT_STUDIO_DIR = BASE_DIR / "srt_studio"
+SRT_STUDIO_DIR.mkdir(parents=True, exist_ok=True)
+
+# In-memory: { workspace_id: { videos: { video_id: { state, filename, ... } } } }
+srt_workspaces: dict[str, dict] = {}
+
+
+def _ws_dir(ws_id: str) -> Path:
+    return SRT_STUDIO_DIR / ws_id
+
+
+def _load_workspace(ws_id: str) -> dict:
+    meta_path = _ws_dir(ws_id) / "workspace.json"
+    if not meta_path.exists():
+        raise HTTPException(status_code=404, detail="Workspace not found")
+    with open(meta_path) as f:
+        return json.load(f)
+
+
+def _save_workspace(ws_id: str, data: dict) -> None:
+    d = _ws_dir(ws_id)
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / "workspace.json", "w") as f:
+        json.dump(data, f, indent=2)
+
+
+@app.post("/srt-studio/create")
+async def srt_studio_create(body: dict) -> dict:
+    """Create a new SRT workspace."""
+    import uuid
+    ws_id = uuid.uuid4().hex[:12]
+    name = body.get("name", "Untitled Workspace")
+    data = {
+        "id": ws_id,
+        "name": name,
+        "created_at": __import__("datetime").datetime.now().isoformat(),
+        "videos": {},
+    }
+    _save_workspace(ws_id, data)
+    return data
+
+
+@app.get("/srt-studio")
+async def srt_studio_list() -> list[dict]:
+    """List all SRT workspaces."""
+    workspaces = []
+    if SRT_STUDIO_DIR.exists():
+        for child in sorted(SRT_STUDIO_DIR.iterdir()):
+            meta = child / "workspace.json"
+            if meta.is_file():
+                with open(meta) as f:
+                    try:
+                        workspaces.append(json.load(f))
+                    except Exception:
+                        pass
+    return workspaces
+
+
+@app.get("/srt-studio/{ws_id}")
+async def srt_studio_get(ws_id: str) -> dict:
+    """Get workspace with per-video transcription status."""
+    data = _load_workspace(ws_id)
+    # Merge in-memory status
+    mem = srt_workspaces.get(ws_id, {}).get("videos", {})
+    for vid, info in data.get("videos", {}).items():
+        if vid in mem:
+            info["state"] = mem[vid].get("state", info.get("state", "uploaded"))
+            info["error"] = mem[vid].get("error")
+    return data
+
+
+@app.delete("/srt-studio/{ws_id}", status_code=204, response_class=Response)
+async def srt_studio_delete(ws_id: str):
+    d = _ws_dir(ws_id)
+    if d.exists():
+        shutil.rmtree(d, ignore_errors=True)
+    srt_workspaces.pop(ws_id, None)
+
+
+@app.post("/srt-studio/{ws_id}/upload")
+async def srt_studio_upload(ws_id: str, files: list[UploadFile]) -> dict:
+    """Upload one or more videos to the workspace."""
+    import uuid
+    data = _load_workspace(ws_id)
+    ws_dir = _ws_dir(ws_id)
+    (ws_dir / "videos").mkdir(exist_ok=True)
+
+    added = []
+    for file in files:
+        vid = uuid.uuid4().hex[:8]
+        filename = file.filename or f"video_{vid}.mp4"
+        dest = ws_dir / "videos" / f"{vid}_{filename}"
+        with open(dest, "wb") as f:
+            content = await file.read()
+            f.write(content)
+
+        data["videos"][vid] = {
+            "id": vid,
+            "filename": filename,
+            "path": str(dest),
+            "state": "uploaded",
+            "error": None,
+        }
+        added.append(vid)
+
+    _save_workspace(ws_id, data)
+    return {"added": len(added), "video_ids": added}
+
+
+@app.post("/srt-studio/{ws_id}/transcribe/{video_id}")
+async def srt_studio_transcribe(ws_id: str, video_id: str) -> dict:
+    """Start transcription for a single video."""
+    data = _load_workspace(ws_id)
+    vid_info = data["videos"].get(video_id)
+    if not vid_info:
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    srt_workspaces.setdefault(ws_id, {"videos": {}})
+    srt_workspaces[ws_id]["videos"][video_id] = {"state": "transcribing"}
+
+    asyncio.create_task(_srt_studio_transcribe(ws_id, video_id, vid_info["path"]))
+    return {"message": f"Transcribing {vid_info['filename']}"}
+
+
+@app.post("/srt-studio/{ws_id}/transcribe-all")
+async def srt_studio_transcribe_all(ws_id: str) -> dict:
+    """Start transcription for all un-transcribed videos in parallel."""
+    data = _load_workspace(ws_id)
+    srt_workspaces.setdefault(ws_id, {"videos": {}})
+
+    started = 0
+    for vid, info in data["videos"].items():
+        srt_path = _ws_dir(ws_id) / "srt" / f"{vid}.srt"
+        current_state = srt_workspaces.get(ws_id, {}).get("videos", {}).get(vid, {}).get("state")
+        if not srt_path.exists() and current_state != "transcribing":
+            srt_workspaces[ws_id]["videos"][vid] = {"state": "transcribing"}
+            asyncio.create_task(_srt_studio_transcribe(ws_id, vid, info["path"]))
+            started += 1
+
+    return {"started": started}
+
+
+async def _srt_studio_transcribe(ws_id: str, video_id: str, video_path: str) -> None:
+    try:
+        ws_dir = _ws_dir(ws_id)
+        work_dir = str(ws_dir / "work" / video_id)
+        os.makedirs(work_dir, exist_ok=True)
+        srt_dir = ws_dir / "srt"
+        srt_dir.mkdir(exist_ok=True)
+
+        audio = await asyncio.get_event_loop().run_in_executor(
+            None, processor.extract_audio, video_path, work_dir)
+        subtitle_data = await asyncio.get_event_loop().run_in_executor(
+            None, processor.transcribe_audio, audio)
+        await asyncio.get_event_loop().run_in_executor(
+            None, processor.generate_srt, subtitle_data, work_dir)
+
+        # Copy SRT to srt dir
+        shutil.copy2(os.path.join(work_dir, "subtitles.srt"), str(srt_dir / f"{video_id}.srt"))
+
+        srt_workspaces[ws_id]["videos"][video_id] = {"state": "done"}
+        logger.info("SRT Studio: transcribed %s", video_id)
+    except Exception as exc:
+        logger.exception("SRT Studio transcription failed: %s", video_id)
+        srt_workspaces[ws_id]["videos"][video_id] = {"state": "error", "error": str(exc)}
+
+
+@app.get("/srt-studio/{ws_id}/srt/{video_id}")
+async def srt_studio_get_srt(ws_id: str, video_id: str) -> dict:
+    srt_path = _ws_dir(ws_id) / "srt" / f"{video_id}.srt"
+    if not srt_path.exists():
+        raise HTTPException(status_code=404, detail="SRT not ready")
+    return {"srt": srt_path.read_text(encoding="utf-8"), "video_id": video_id}
+
+
+@app.put("/srt-studio/{ws_id}/srt/{video_id}")
+async def srt_studio_save_srt(ws_id: str, video_id: str, body: dict) -> dict:
+    srt_content = body.get("srt", "")
+    if not srt_content.strip():
+        raise HTTPException(status_code=400, detail="Empty SRT")
+    srt_dir = _ws_dir(ws_id) / "srt"
+    srt_dir.mkdir(exist_ok=True)
+    (srt_dir / f"{video_id}.srt").write_text(srt_content, encoding="utf-8")
+    return {"message": "Saved"}
+
+
+@app.get("/srt-studio/{ws_id}/srt/{video_id}/download")
+async def srt_studio_download_srt(ws_id: str, video_id: str):
+    srt_path = _ws_dir(ws_id) / "srt" / f"{video_id}.srt"
+    if not srt_path.exists():
+        raise HTTPException(status_code=404, detail="SRT not found")
+    data = _load_workspace(ws_id)
+    vid_info = data["videos"].get(video_id, {})
+    filename = vid_info.get("filename", "video").rsplit(".", 1)[0] + ".srt"
+    return FileResponse(str(srt_path), media_type="text/plain", filename=filename)
+
+
+@app.get("/srt-studio/{ws_id}/video/{video_id}")
+async def srt_studio_serve_video(ws_id: str, video_id: str):
+    """Serve the original video for preview."""
+    data = _load_workspace(ws_id)
+    vid_info = data["videos"].get(video_id)
+    if not vid_info:
+        raise HTTPException(status_code=404, detail="Video not found")
+    return FileResponse(vid_info["path"], media_type="video/mp4")
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 

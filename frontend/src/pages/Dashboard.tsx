@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Plus, FolderOpen, Film, Clock, Loader2, Type } from "lucide-react";
+import { Plus, FolderOpen, Film, Clock, Loader2, Type, Captions } from "lucide-react";
 import { fetchProjects } from "../api";
 import type { Project } from "../types";
 
@@ -25,6 +25,13 @@ export default function Dashboard() {
           <p className="app-subtitle">Content Repurposing Engine</p>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
+          <button
+            className="btn btn-secondary"
+            onClick={() => navigate("/srt-studio")}
+          >
+            <Captions size={18} />
+            SRT Studio
+          </button>
           <button
             className="btn btn-secondary"
             onClick={() => navigate("/quick-subs")}
