@@ -5,6 +5,7 @@ import ProjectView from "./pages/ProjectView";
 import SubtitleEditor from "./pages/SubtitleEditor";
 import QuickSubs from "./pages/QuickSubs";
 import SrtStudio from "./pages/SrtStudio";
+import BulkAdapt from "./pages/BulkAdapt";
 import "./App.css";
 
 export default function App() {
@@ -18,6 +19,8 @@ export default function App() {
         <Route path="/quick-subs" element={<QuickSubs />} />
         <Route path="/srt-studio" element={<SrtStudio />} />
         <Route path="/srt-studio/:wsId" element={<SrtStudio />} />
+        <Route path="/bulk" element={<BulkAdapt />} />
+        <Route path="/bulk/:wsId" element={<BulkAdapt />} />
       </Routes>
     </div>
   );

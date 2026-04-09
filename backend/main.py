@@ -19,7 +19,7 @@ from models import (
     ProjectCreate,
     UploadVideosRequest,
 )
-from processor import FORMATS, VideoProcessor
+from processor import FORMATS, VideoProcessor, _detect_and_segment
 
 # ---------------------------------------------------------------------------
 # Config
@@ -507,14 +507,21 @@ def _run_stage_sync(
     config_dict = config.model_dump()
     stage_out = str(_stage_dir(project_id, video_stem, stage))
 
-    # Update progress as we go
-    fmt_list = list(FORMATS.keys())
+    # Detect faces once for adapt stage
+    cached_segments = None
+    if stage == "adapt":
+        try:
+            cached_segments = _detect_and_segment(video_path)
+        except Exception:
+            pass
 
     for fmt_name, dims in FORMATS.items():
         w, h = dims["width"], dims["height"]
 
         if stage == "adapt":
-            processor.crop_video(video_path, w, h, stage_out, output_name=f"{fmt_name}.mp4")
+            processor.crop_video(video_path, w, h, stage_out,
+                                 output_name=f"{fmt_name}.mp4",
+                                 cached_segments=cached_segments)
             _update_stage_progress(project_id, video_stem, stage, fmt_name)
 
         elif stage == "subtitle":
@@ -1032,6 +1039,334 @@ async def srt_studio_serve_video(ws_id: str, video_id: str):
     if not vid_info:
         raise HTTPException(status_code=404, detail="Video not found")
     return FileResponse(vid_info["path"], media_type="video/mp4")
+
+
+# ---------------------------------------------------------------------------
+# Bulk Adapt — multi-video bulk face-track crop + logo + outro (no subs)
+# ---------------------------------------------------------------------------
+
+BULK_DIR = BASE_DIR / "bulk"
+BULK_DIR.mkdir(parents=True, exist_ok=True)
+
+# In-memory status: { ws_id: { video_id: { state, progress, done_formats, error } } }
+bulk_status: dict[str, dict] = {}
+
+
+def _bulk_ws_dir(ws_id: str) -> Path:
+    return BULK_DIR / ws_id
+
+
+def _load_bulk_ws(ws_id: str) -> dict:
+    meta = _bulk_ws_dir(ws_id) / "workspace.json"
+    if not meta.exists():
+        raise HTTPException(status_code=404, detail="Workspace not found")
+    with open(meta) as f:
+        return json.load(f)
+
+
+def _save_bulk_ws(ws_id: str, data: dict) -> None:
+    d = _bulk_ws_dir(ws_id)
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / "workspace.json", "w") as f:
+        json.dump(data, f, indent=2)
+
+
+@app.post("/bulk/create")
+async def bulk_create(body: dict) -> dict:
+    import uuid
+    ws_id = uuid.uuid4().hex[:12]
+    data = {
+        "id": ws_id,
+        "name": body.get("name", "Bulk Workspace"),
+        "created_at": __import__("datetime").datetime.now().isoformat(),
+        "videos": {},
+        "bullet_logo": None,
+        "show_logo": None,
+        "face_track": True,
+        "outros": {"vertical": None, "square": None, "portrait_alt": None, "landscape": None},
+    }
+    _save_bulk_ws(ws_id, data)
+    return data
+
+
+@app.get("/bulk")
+async def bulk_list() -> list[dict]:
+    workspaces = []
+    if BULK_DIR.exists():
+        for child in sorted(BULK_DIR.iterdir()):
+            meta = child / "workspace.json"
+            if meta.is_file():
+                with open(meta) as f:
+                    try:
+                        workspaces.append(json.load(f))
+                    except Exception:
+                        pass
+    return workspaces
+
+
+@app.get("/bulk/{ws_id}")
+async def bulk_get(ws_id: str) -> dict:
+    data = _load_bulk_ws(ws_id)
+    mem = bulk_status.get(ws_id, {})
+    for vid, info in data.get("videos", {}).items():
+        if vid in mem:
+            info["state"] = mem[vid].get("state", info.get("state", "uploaded"))
+            info["progress"] = mem[vid].get("progress", 0)
+            info["done_formats"] = mem[vid].get("done_formats", [])
+            info["error"] = mem[vid].get("error")
+    return data
+
+
+@app.delete("/bulk/{ws_id}", status_code=204, response_class=Response)
+async def bulk_delete(ws_id: str):
+    d = _bulk_ws_dir(ws_id)
+    if d.exists():
+        shutil.rmtree(d, ignore_errors=True)
+    bulk_status.pop(ws_id, None)
+
+
+@app.post("/bulk/{ws_id}/settings")
+async def bulk_update_settings(ws_id: str, body: dict) -> dict:
+    data = _load_bulk_ws(ws_id)
+    if "face_track" in body:
+        data["face_track"] = bool(body["face_track"])
+    _save_bulk_ws(ws_id, data)
+    return {"face_track": data.get("face_track", True)}
+
+
+@app.post("/bulk/{ws_id}/upload-videos")
+async def bulk_upload_videos(ws_id: str, files: list[UploadFile]) -> dict:
+    import uuid
+    data = _load_bulk_ws(ws_id)
+    videos_dir = _bulk_ws_dir(ws_id) / "videos"
+    videos_dir.mkdir(exist_ok=True)
+    added = []
+    for file in files:
+        vid = uuid.uuid4().hex[:8]
+        filename = file.filename or f"video_{vid}.mp4"
+        dest = videos_dir / f"{vid}_{filename}"
+        with open(dest, "wb") as f:
+            content = await file.read()
+            f.write(content)
+        data["videos"][vid] = {
+            "id": vid, "filename": filename, "path": str(dest),
+            "state": "uploaded", "error": None, "progress": 0, "done_formats": [],
+        }
+        added.append(vid)
+    _save_bulk_ws(ws_id, data)
+    return {"added": len(added)}
+
+
+@app.post("/bulk/{ws_id}/upload-asset")
+async def bulk_upload_asset(ws_id: str, type: str, file: UploadFile) -> dict:
+    """type: bullet_logo | show_logo | outro_vertical | outro_square | outro_portrait_alt | outro_landscape"""
+    data = _load_bulk_ws(ws_id)
+    assets_dir = _bulk_ws_dir(ws_id) / "assets"
+    assets_dir.mkdir(exist_ok=True)
+
+    ext = Path(file.filename or "f").suffix or ".bin"
+    name_map = {
+        "bullet_logo": f"bullet_logo{ext}",
+        "show_logo": f"show_logo{ext}",
+        "outro_vertical": f"outro_vertical{ext}",
+        "outro_square": f"outro_square{ext}",
+        "outro_portrait_alt": f"outro_portrait_alt{ext}",
+        "outro_landscape": f"outro_landscape{ext}",
+    }
+    if type not in name_map:
+        raise HTTPException(status_code=400, detail=f"Invalid asset type: {type}")
+
+    dest = assets_dir / name_map[type]
+    with open(dest, "wb") as f:
+        content = await file.read()
+        f.write(content)
+
+    dest_str = str(dest)
+    if type == "bullet_logo":
+        data["bullet_logo"] = dest_str
+    elif type == "show_logo":
+        data["show_logo"] = dest_str
+    elif type.startswith("outro_"):
+        fmt = type.replace("outro_", "")
+        data["outros"][fmt] = dest_str
+
+    _save_bulk_ws(ws_id, data)
+    return {"path": dest_str}
+
+
+@app.post("/bulk/{ws_id}/process-all")
+async def bulk_process_all(ws_id: str) -> dict:
+    """Queue all un-rendered videos for processing (2 at a time, FIFO)."""
+    data = _load_bulk_ws(ws_id)
+    bulk_status.setdefault(ws_id, {})
+
+    started = 0
+    for vid, info in data["videos"].items():
+        out_dir = _bulk_ws_dir(ws_id) / "outputs" / vid
+        already_done = out_dir.exists() and len(list(out_dir.glob("*.mp4"))) == 4
+        current = bulk_status[ws_id].get(vid, {}).get("state")
+        if not already_done and current not in ("processing", "queued"):
+            bulk_status[ws_id][vid] = {"state": "queued", "progress": 0, "done_formats": []}
+            asyncio.create_task(_bulk_process_video(ws_id, vid, info["path"], data))
+            started += 1
+    return {"started": started}
+
+
+@app.post("/bulk/{ws_id}/process/{video_id}")
+async def bulk_process_one(ws_id: str, video_id: str) -> dict:
+    data = _load_bulk_ws(ws_id)
+    vid_info = data["videos"].get(video_id)
+    if not vid_info:
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    current = bulk_status.setdefault(ws_id, {}).get(video_id, {}).get("state")
+    if current in ("processing", "queued"):
+        return {"message": "Already queued"}
+
+    bulk_status[ws_id][video_id] = {"state": "queued", "progress": 0, "done_formats": []}
+    asyncio.create_task(_bulk_process_video(ws_id, video_id, vid_info["path"], data))
+    return {"message": "Queued"}
+
+
+# Concurrency: process at most 2 videos at a time
+_bulk_sem: Optional[asyncio.Semaphore] = None
+
+
+def _get_bulk_sem() -> asyncio.Semaphore:
+    global _bulk_sem
+    if _bulk_sem is None:
+        _bulk_sem = asyncio.Semaphore(2)
+    return _bulk_sem
+
+
+async def _bulk_process_video(ws_id: str, vid: str, video_path: str, data: dict) -> None:
+    async with _get_bulk_sem():
+        # Transition from queued → processing once we acquire the semaphore
+        bulk_status[ws_id][vid] = {"state": "processing", "progress": 0, "done_formats": []}
+        try:
+            out_dir = _bulk_ws_dir(ws_id) / "outputs" / vid
+            out_dir.mkdir(parents=True, exist_ok=True)
+            work_base = _bulk_ws_dir(ws_id) / "work" / vid
+            work_base.mkdir(parents=True, exist_ok=True)
+
+            bullet = data.get("bullet_logo")
+            show = data.get("show_logo")
+            outros = data.get("outros", {})
+            done_formats = []
+
+            loop = asyncio.get_event_loop()
+            face_track = data.get("face_track", True)
+
+            # Detect faces ONCE, reuse for all 4 formats
+            cached_segments = None
+            if face_track:
+                bulk_status[ws_id][vid]["progress"] = 0.02  # show "detecting faces"
+                try:
+                    cached_segments = await loop.run_in_executor(
+                        None, _detect_and_segment, video_path)
+                    logger.info("Face detection done for %s: %d segments", vid, len(cached_segments[0]))
+                except Exception as exc:
+                    logger.warning("Face detection failed (%s), using center crop", exc)
+                    face_track = False
+
+            for fi, (fmt_name, dims) in enumerate(FORMATS.items()):
+                w, h = dims["width"], dims["height"]
+                fmt_work = str(work_base / fmt_name)
+                os.makedirs(fmt_work, exist_ok=True)
+
+                def _update_sub(step: int, fmt_i: int = fi):
+                    pct = (fmt_i + step / 4) / len(FORMATS)
+                    bulk_status[ws_id][vid]["progress"] = max(0.05, pct)
+
+                _update_sub(0)
+
+                # 1. Crop (reuse cached face positions)
+                cropped = await loop.run_in_executor(
+                    None, processor.crop_video, video_path, w, h, fmt_work, "cropped.mp4",
+                    face_track, cached_segments)
+                _update_sub(1)
+
+                # 2. Logos
+                with_logos = await loop.run_in_executor(
+                    None, processor.overlay_logos, cropped, bullet, show, w, h, fmt_work, "logos.mp4")
+                current = with_logos if with_logos != cropped else cropped
+                _update_sub(2)
+
+                # 3. Chime
+                with_chime = await loop.run_in_executor(None, processor.add_chime, current, fmt_work)
+                _update_sub(3)
+
+                # 4. Outro
+                outro_path = outros.get(fmt_name)
+                final_path = str(out_dir / f"{fmt_name}.mp4")
+                with_outro = await loop.run_in_executor(
+                    None, processor.append_outro, with_chime, outro_path, fmt_work)
+
+                # Move/copy to output
+                if with_outro != with_chime:
+                    shutil.move(with_outro, final_path)
+                else:
+                    shutil.copy2(with_chime, final_path)
+
+                done_formats.append(fmt_name)
+                bulk_status[ws_id][vid] = {
+                    "state": "processing", "progress": len(done_formats) / len(FORMATS),
+                    "done_formats": done_formats,
+                }
+
+            bulk_status[ws_id][vid] = {
+                "state": "done", "progress": 1.0, "done_formats": done_formats,
+            }
+            logger.info("Bulk: finished %s", vid)
+        except Exception as exc:
+            logger.exception("Bulk processing failed: %s", vid)
+            bulk_status[ws_id][vid] = {
+                "state": "error", "progress": 0, "done_formats": [], "error": str(exc),
+            }
+
+
+@app.get("/bulk/{ws_id}/download/{video_id}/{format_name}")
+async def bulk_download(ws_id: str, video_id: str, format_name: str):
+    path = _bulk_ws_dir(ws_id) / "outputs" / video_id / f"{format_name}.mp4"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Output not found")
+    data = _load_bulk_ws(ws_id)
+    vname = data["videos"].get(video_id, {}).get("filename", "video").rsplit(".", 1)[0]
+    return FileResponse(str(path), media_type="video/mp4", filename=f"{vname}_{format_name}.mp4")
+
+
+@app.get("/bulk/{ws_id}/download-all")
+async def bulk_download_all(ws_id: str):
+    """Zip all output videos with structure: filename/filename_WxH/filename_WxH.mp4"""
+    import zipfile
+    data = _load_bulk_ws(ws_id)
+    outputs_dir = _bulk_ws_dir(ws_id) / "outputs"
+    if not outputs_dir.exists():
+        raise HTTPException(status_code=404, detail="No outputs yet")
+
+    # Format name → resolution label
+    res_label = {
+        "vertical": "1080x1920",
+        "square": "1080x1080",
+        "portrait_alt": "1200x1500",
+        "landscape": "1920x1080",
+    }
+
+    zip_path = _bulk_ws_dir(ws_id) / "all_outputs.zip"
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
+        for vid, info in data["videos"].items():
+            vid_dir = outputs_dir / vid
+            if not vid_dir.exists():
+                continue
+            stem = info["filename"].rsplit(".", 1)[0]
+            for mp4 in vid_dir.glob("*.mp4"):
+                fmt_name = mp4.stem
+                res = res_label.get(fmt_name, fmt_name)
+                # Path: filename/filename_1920x1080/filename_1920x1080.mp4
+                arcname = f"{stem}/{stem}_{res}/{stem}_{res}.mp4"
+                zf.write(mp4, arcname)
+
+    return FileResponse(str(zip_path), media_type="application/zip", filename=f"{data['name']}.zip")
 
 
 # ---------------------------------------------------------------------------
