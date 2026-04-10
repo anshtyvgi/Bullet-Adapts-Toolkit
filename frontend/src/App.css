@@ -1637,6 +1637,13 @@
   border: 1px solid #262626;
   border-radius: 12px;
   overflow: hidden;
+  transition: border-color 0.3s, box-shadow 0.3s, background 0.3s;
+}
+
+.bulk-video-card.outro-approved {
+  border-color: #22c55e;
+  box-shadow: 0 0 0 1px #22c55e40, 0 4px 20px #22c55e18;
+  background: #0d1a10;
 }
 
 .bulk-video-card-header {

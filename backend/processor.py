@@ -1025,7 +1025,7 @@ class VideoProcessor:
         _run_ffmpeg([
             "ffmpeg", "-y", "-i", video_path,
             "-vf", vf,
-            "-c:v", "h264_videotoolbox", "-b:v", "8M",
+            "-c:v", "h264_videotoolbox", "-b:v", "4M",
             "-c:a", "aac", "-b:a", "192k",
             out,
         ], desc="center_crop")
@@ -1040,7 +1040,7 @@ class VideoProcessor:
         _run_ffmpeg([
             "ffmpeg", "-y", "-i", video_path,
             "-vf", f"ass={escaped}",
-            "-c:v", "h264_videotoolbox", "-b:v", "8M",
+            "-c:v", "h264_videotoolbox", "-b:v", "4M",
             "-c:a", "copy", out,
         ], desc="burn_subtitles")
         return out
@@ -1109,7 +1109,7 @@ class VideoProcessor:
             _run_ffmpeg([
                 "ffmpeg", "-y", "-i", video_path,
                 "-vf", f"ass={escaped}",
-                "-c:v", "h264_videotoolbox", "-b:v", "8M",
+                "-c:v", "h264_videotoolbox", "-b:v", "4M",
                 "-c:a", "copy", out,
             ], desc="burn_subs_only")
             return out
@@ -1119,7 +1119,7 @@ class VideoProcessor:
             "ffmpeg", "-y", *inputs,
             "-filter_complex", ";".join(vf_parts),
             "-map", stream, "-map", "0:a?",
-            "-c:v", "h264_videotoolbox", "-b:v", "8M",
+            "-c:v", "h264_videotoolbox", "-b:v", "4M",
             "-c:a", "copy", out,
         ], desc="burn_subs_and_logos")
         return out
@@ -1181,7 +1181,7 @@ class VideoProcessor:
             "ffmpeg", "-y", *inputs,
             "-filter_complex", ";".join(filter_parts),
             "-map", stream, "-map", "0:a?",
-            "-c:v", "h264_videotoolbox", "-b:v", "8M",
+            "-c:v", "h264_videotoolbox", "-b:v", "4M",
             "-c:a", "copy", out,
         ], desc="overlay_logos")
         return out
@@ -1231,7 +1231,7 @@ class VideoProcessor:
             _run_ffmpeg(["ffmpeg", "-y", "-i", outro_path,
                          "-vf", outro_vf, "-af", "aresample=48000,asetpts=PTS-STARTPTS",
                          "-r", str(fps),
-                         "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p",
+                         "-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p",
                          "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                          "-movflags", "+faststart", output_path], desc="pre_norm_outro")
         else:
@@ -1239,7 +1239,7 @@ class VideoProcessor:
                          "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
                          "-map", "0:v", "-map", "1:a",
                          "-vf", outro_vf, "-r", str(fps),
-                         "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p",
+                         "-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p",
                          "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                          "-shortest", "-movflags", "+faststart", output_path], desc="pre_norm_outro_silent")
         return output_path
@@ -1261,7 +1261,7 @@ class VideoProcessor:
             _run_ffmpeg(["ffmpeg", "-y", "-i", video_path,
                          "-vf", main_vf, "-af", audio_filters,
                          "-r", str(fps),
-                         "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p",
+                         "-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p",
                          "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                          "-movflags", "+faststart", main_f], desc="prep_main")
         else:
@@ -1269,7 +1269,7 @@ class VideoProcessor:
                          "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
                          "-map", "0:v", "-map", "1:a",
                          "-vf", main_vf, "-r", str(fps),
-                         "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p",
+                         "-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p",
                          "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                          "-shortest", "-movflags", "+faststart", main_f], desc="prep_main_silent")
 
@@ -1285,7 +1285,7 @@ class VideoProcessor:
                 _run_ffmpeg(["ffmpeg", "-y", "-i", outro_path,
                              "-vf", outro_vf, "-af", audio_filters,
                              "-r", str(fps),
-                             "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p",
+                             "-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p",
                              "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                              "-movflags", "+faststart", outro_f], desc="prep_outro")
             else:
@@ -1293,7 +1293,7 @@ class VideoProcessor:
                              "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
                              "-map", "0:v", "-map", "1:a",
                              "-vf", outro_vf, "-r", str(fps),
-                             "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p",
+                             "-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p",
                              "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                              "-shortest", "-movflags", "+faststart", outro_f], desc="prep_outro_silent")
 

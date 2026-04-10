@@ -337,6 +337,12 @@ function WorkspaceDetail() {
     loadWs();
   };
 
+  const handleRedoStage = async (vid: string, stage: string) => {
+    if (!wsId) return;
+    await fetch(`${API}/bulk/${wsId}/redo-stage/${vid}/${stage}`, { method: "POST" });
+    loadWs();
+  };
+
   const [previewSrc, setPreviewSrc] = useState<string | null>(null);
   const [previewTitle, setPreviewTitle] = useState("");
   const openPreview = (vid: string, stage: string, fmt: string, fname: string) => {
@@ -528,8 +534,10 @@ function WorkspaceDetail() {
             const adaptDone = Object.keys(stages.adapt.outputs).length > 0 || stages.adapt.approved;
             const isIdle = !isProc && !adaptDone;
 
+            const outroApproved = stages.outro.approved;
+
             return (
-              <div key={vid.id} className="bulk-video-card">
+              <div key={vid.id} className={`bulk-video-card${outroApproved ? " outro-approved" : ""}`}>
                 <div className="bulk-video-card-header">
                   <div className="srt-video-info">
                     <Film size={16} />
@@ -651,6 +659,11 @@ function WorkspaceDetail() {
                                 <ThumbsUp size={13} /> Approve
                               </button>
                             </>
+                          )}
+                          {!isCurrent && (
+                            <button className="btn btn-secondary btn-sm" onClick={() => handleRedoStage(vid.id, stage.key)} title={`Redo ${stage.label}`}>
+                              <RefreshCw size={13} /> Redo
+                            </button>
                           )}
                           {approved && stage.key === "outro" && (
                             <>

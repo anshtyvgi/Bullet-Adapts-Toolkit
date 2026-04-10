@@ -1514,6 +1514,9 @@ async def _stage_adapt(ws_id: str, vid: str, video_path: str, data: dict) -> Non
             )
         done.append(fmt_name)
 
+    # Clean up work dir — all temp files, edited master, per-format intermediates
+    shutil.rmtree(str(work_base), ignore_errors=True)
+
     bulk_status[ws_id][vid] = {
         "state": "awaiting_approval", "stage": "adapt",
         "progress": 1.0, "done_formats": done,
@@ -1564,6 +1567,10 @@ async def _stage_logos(ws_id: str, vid: str, data: dict) -> None:
             "done_formats": done,
         }
 
+    # Clean up logos work dir + adapt stage outputs (no longer needed)
+    shutil.rmtree(str(work_base), ignore_errors=True)
+    shutil.rmtree(str(_bulk_ws_dir(ws_id) / "stages" / vid / "adapt"), ignore_errors=True)
+
     bulk_status[ws_id][vid] = {
         "state": "awaiting_approval", "stage": "logos",
         "progress": 1.0, "done_formats": done,
@@ -1607,6 +1614,10 @@ async def _stage_outro(ws_id: str, vid: str, data: dict) -> None:
             "progress": len(done) / len(FORMATS),
             "done_formats": done,
         }
+
+    # Clean up outro work dir + logos stage outputs (finals are in outputs/)
+    shutil.rmtree(str(work_base), ignore_errors=True)
+    shutil.rmtree(str(_bulk_ws_dir(ws_id) / "stages" / vid / "logos"), ignore_errors=True)
 
     bulk_status[ws_id][vid] = {
         "state": "done", "stage": "outro",
@@ -1816,18 +1827,123 @@ async def bulk_restart_all(ws_id: str) -> dict:
     return {"restarted": restarted}
 
 
+@app.post("/bulk/{ws_id}/redo-stage/{video_id}/{stage}")
+async def bulk_redo_stage(ws_id: str, video_id: str, stage: str) -> dict:
+    """Wipe a stage's outputs and re-run it (adapt | logos | outro)."""
+    if stage not in ("adapt", "logos", "outro"):
+        raise HTTPException(status_code=400, detail="Unknown stage")
+    data = _load_bulk_ws(ws_id)
+    if video_id not in data["videos"]:
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    # Cancel any running task
+    key = (ws_id, video_id)
+    processor_mod.cancel_key(key)
+    task = bulk_tasks.get(key)
+    if task and not task.done():
+        task.cancel()
+    processor_mod.clear_cancel(key)
+    bulk_tasks.pop(key, None)
+
+    ws_root = _bulk_ws_dir(ws_id)
+
+    # Wipe this stage and all downstream stages/outputs
+    for s in ("adapt", "logos", "outro")[("adapt", "logos", "outro").index(stage):]:
+        stage_dir = ws_root / "stages" / video_id / s
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
+        work_dir = ws_root / "work" / video_id / s
+        if work_dir.exists():
+            shutil.rmtree(work_dir)
+    # Always wipe final outputs when redoing anything
+    out_dir = ws_root / "outputs" / video_id
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+
+    bulk_status.setdefault(ws_id, {})[video_id] = {"state": "processing", "stage": stage, "progress": 0, "done_formats": []}
+
+    async def _run():
+        try:
+            vid_info = data["videos"][video_id]
+            if stage == "adapt":
+                await _stage_adapt(ws_id, video_id, vid_info["path"], data)
+                await _stage_logos(ws_id, video_id, data)
+                await _stage_outro(ws_id, video_id, data)
+            elif stage == "logos":
+                await _stage_logos(ws_id, video_id, data)
+                await _stage_outro(ws_id, video_id, data)
+            elif stage == "outro":
+                await _stage_outro(ws_id, video_id, data)
+            bulk_status[ws_id][video_id] = {"state": "done", "progress": 1.0, "done_formats": list(FORMATS.keys()), "stage": "outro"}
+        except Exception as exc:
+            logger.exception("Redo stage %s failed: %s", stage, video_id)
+            bulk_status[ws_id][video_id] = {"state": "error", "error": str(exc)}
+
+    bulk_tasks[key] = asyncio.create_task(_run())
+    return {"message": f"Redo {stage} started"}
+
+
+@app.post("/bulk/{ws_id}/redo-outro/{video_id}")
+async def bulk_redo_outro(ws_id: str, video_id: str) -> dict:
+    """Wipe outro outputs and re-run outro stage without re-adapting."""
+    data = _load_bulk_ws(ws_id)
+    if video_id not in data["videos"]:
+        raise HTTPException(status_code=404, detail="Video not found")
+    # Cancel any running task
+    key = (ws_id, video_id)
+    processor_mod.cancel_key(key)
+    task = bulk_tasks.get(key)
+    if task and not task.done():
+        task.cancel()
+    processor_mod.clear_cancel(key)
+    bulk_tasks.pop(key, None)
+    # Wipe final outputs so they get regenerated
+    out_dir = _bulk_ws_dir(ws_id) / "outputs" / video_id
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    # Wipe outro work dir
+    work_outro = _bulk_ws_dir(ws_id) / "work" / video_id / "outro"
+    if work_outro.exists():
+        shutil.rmtree(work_outro)
+    bulk_status.setdefault(ws_id, {})[video_id] = {"state": "processing", "stage": "outro", "progress": 0, "done_formats": []}
+    async def _run():
+        try:
+            await _stage_outro(ws_id, video_id, data)
+        except Exception as exc:
+            logger.exception("Redo outro failed: %s", video_id)
+            bulk_status[ws_id][video_id] = {"state": "error", "error": str(exc)}
+    bulk_tasks[key] = asyncio.create_task(_run())
+    return {"message": "Redo outro started"}
+
+
 @app.post("/bulk/{ws_id}/approve/{video_id}/{stage}")
 async def bulk_approve_stage(ws_id: str, video_id: str, stage: str) -> dict:
-    """Mark a stage as approved and auto-start the next stage."""
+    """Mark a stage as approved, save state snapshot, auto-start next stage."""
     if stage not in ("adapt", "logos", "outro"):
         raise HTTPException(status_code=400, detail="Invalid stage")
-    out_dir = _bulk_ws_dir(ws_id) / "stages" / video_id / stage
+
+    # Outro outputs live in outputs/{vid}/, other stages in stages/{vid}/{stage}/
+    if stage == "outro":
+        out_dir = _bulk_ws_dir(ws_id) / "outputs" / video_id
+    else:
+        out_dir = _bulk_ws_dir(ws_id) / "stages" / video_id / stage
+
     if not out_dir.exists() or not any(out_dir.glob("*.mp4")):
-        raise HTTPException(status_code=400, detail="Stage outputs not found")
+        raise HTTPException(status_code=400, detail="Stage outputs not found — run the stage first")
 
     _approval_path(ws_id, video_id, stage).write_text("approved")
     bulk_status.setdefault(ws_id, {}).setdefault(video_id, {})
     bulk_status[ws_id][video_id]["state"] = "approved"
+
+    # Auto-save snapshot on approve
+    import shutil as _shutil
+    from datetime import datetime
+    src = _bulk_ws_dir(ws_id) / "stages" / video_id
+    if src.exists():
+        saves_dir = _bulk_ws_dir(ws_id) / "saves" / video_id
+        saves_dir.mkdir(parents=True, exist_ok=True)
+        save_dir = saves_dir / f"{stage}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        _shutil.copytree(src, save_dir)
 
     # Auto-start next stage
     next_stage = {"adapt": "logos", "logos": "outro"}.get(stage)
