@@ -1441,15 +1441,22 @@ def _stage_outputs(ws_id: str, vid: str, stage: str) -> dict:
 
 
 async def _stage_adapt(ws_id: str, vid: str, video_path: str, data: dict) -> None:
-    """Stage 1: Editor pass → smart crop to all 4 formats (skips same-AR formats)."""
+    """Stage 1: Editor pass → face-tracked crop → logos → saved to stages/adapt/.
+
+    Processes each format end-to-end (crop+logos in one pass) so we never
+    hold more than one format's intermediate file at a time.
+    Peak storage: edited_master + one format crop + final output per format.
+    """
     out_dir = _stage_dir_bulk(ws_id, vid, "adapt")
     work_base = _bulk_ws_dir(ws_id) / "work" / vid / "adapt"
     work_base.mkdir(parents=True, exist_ok=True)
 
     key = (ws_id, vid)
     face_track = data.get("face_track", True)
+    bullet = data.get("bullet_logo")
+    show = data.get("show_logo")
 
-    # ── Editor pass: speech-driven highlight selection, hook first ──────────
+    # ── Editor pass ──────────────────────────────────────────────────────────
     _set_status(ws_id, vid, "processing", "adapt", 0.01, [], "editing")
     editor_work = str(work_base / "editor")
     os.makedirs(editor_work, exist_ok=True)
@@ -1461,7 +1468,7 @@ async def _stage_adapt(ws_id: str, vid: str, video_path: str, data: dict) -> Non
         logger.warning("Editor pass failed (%s), using original", exc)
         edit_path = video_path
 
-    # ── Detect which formats need real crop vs simple scale ────────────────
+    # ── Dimensions + face detection (once, shared across all formats) ────────
     try:
         edit_w, edit_h = processor_mod._get_video_dimensions(edit_path)
         edit_ar = edit_w / edit_h if edit_h else 1.0
@@ -1469,11 +1476,10 @@ async def _stage_adapt(ws_id: str, vid: str, video_path: str, data: dict) -> Non
         edit_ar = None
 
     needs_crop = {
-        fmt: dims for fmt, dims in FORMATS.items()
+        fmt for fmt, dims in FORMATS.items()
         if edit_ar is None or abs((dims["width"] / dims["height"]) - edit_ar) > 0.05
     }
 
-    # ── Face detection only for formats that actually need a crop ──────────
     cached_segments = None
     if face_track and needs_crop:
         _set_status(ws_id, vid, "processing", "adapt", 0.12, [], "face_scan")
@@ -1485,36 +1491,55 @@ async def _stage_adapt(ws_id: str, vid: str, video_path: str, data: dict) -> Non
             logger.warning("Face detection failed (%s), center crop fallback", exc)
             face_track = False
 
-    # ── Per-format render ──────────────────────────────────────────────────
+    # ── Per-format: crop → logos → save final, delete intermediate immediately ─
     done: list[str] = []
+    n = len(FORMATS)
     for fi, (fmt_name, dims) in enumerate(FORMATS.items()):
         if processor_mod.is_cancelled(key):
             raise RuntimeError("Cancelled")
         w, h = dims["width"], dims["height"]
-        out_path = str(out_dir / f"{fmt_name}.mp4")
-        os.makedirs(str(work_base / fmt_name), exist_ok=True)
+        fmt_work = str(work_base / fmt_name)
+        os.makedirs(fmt_work, exist_ok=True)
 
         _set_status(ws_id, vid, "processing", "adapt",
-                    0.12 + (fi / len(FORMATS)) * 0.88, done, fmt_name)
+                    0.15 + (fi / n) * 0.85, done, fmt_name)
 
+        # Step 1: crop
         if fmt_name not in needs_crop and edit_ar is not None:
-            # Source already matches this AR — simple scale, no crop overhead
+            crop_path = os.path.join(fmt_work, "crop.mp4")
             await _run_executor_keyed(
                 key, processor_mod._run_ffmpeg,
                 ["ffmpeg", "-y", "-i", edit_path,
                  "-vf", f"scale={w}:{h}",
-                 "-c:v", "h264_videotoolbox", "-b:v", "8M",
-                 "-c:a", "aac", "-b:a", "192k", out_path],
+                 "-c:v", "h264_videotoolbox", "-b:v", "4M",
+                 "-c:a", "aac", "-b:a", "192k", crop_path],
                 f"scale_{fmt_name}",
             )
         else:
-            await _run_executor_keyed(
-                key, processor.crop_video, edit_path, w, h, str(out_dir),
-                f"{fmt_name}.mp4", face_track, cached_segments,
+            crop_path = await _run_executor_keyed(
+                key, processor.crop_video, edit_path, w, h, fmt_work,
+                "crop.mp4", face_track, cached_segments,
             )
+
+        # Step 2: logos overlay (in-place in fmt_work, then delete crop)
+        logos_path = await _run_executor_keyed(
+            key, processor.overlay_logos,
+            crop_path, bullet, show, w, h, fmt_work, "logos.mp4",
+        )
+        # Delete crop immediately — logos is the keeper
+        if logos_path != crop_path and os.path.exists(crop_path):
+            os.remove(crop_path)
+
+        # Step 3: move logos output to adapt stage dir
+        final = str(out_dir / f"{fmt_name}.mp4")
+        shutil.move(logos_path if logos_path != crop_path else crop_path, final)
+
+        # Delete per-format work dir immediately
+        shutil.rmtree(fmt_work, ignore_errors=True)
+
         done.append(fmt_name)
 
-    # Clean up work dir — all temp files, edited master, per-format intermediates
+    # Delete editor work dir (edited master no longer needed)
     shutil.rmtree(str(work_base), ignore_errors=True)
 
     bulk_status[ws_id][vid] = {
@@ -1533,44 +1558,48 @@ def _set_status(ws_id: str, vid: str, state: str, stage: str,
 
 
 async def _stage_logos(ws_id: str, vid: str, data: dict) -> None:
-    """Stage 2: Overlay logos on each adapt output."""
+    """Stage 2: logos are now merged into adapt. This is a no-op pass-through."""
+    # Logos are applied during _stage_adapt for efficiency. If called separately
+    # (e.g. redo logos), apply logos to adapt outputs in-place.
     bullet = data.get("bullet_logo")
     show = data.get("show_logo")
-    in_dir = _bulk_ws_dir(ws_id) / "stages" / vid / "adapt"
+    has_bullet = bullet and os.path.isfile(bullet)
+    has_show = show and os.path.isfile(show)
+
+    adapt_dir = _bulk_ws_dir(ws_id) / "stages" / vid / "adapt"
     out_dir = _stage_dir_bulk(ws_id, vid, "logos")
     work_base = _bulk_ws_dir(ws_id) / "work" / vid / "logos"
     work_base.mkdir(parents=True, exist_ok=True)
-
     key = (ws_id, vid)
     done = []
+
     for fi, (fmt_name, dims) in enumerate(FORMATS.items()):
         if processor_mod.is_cancelled(key):
             raise RuntimeError("Cancelled")
         w, h = dims["width"], dims["height"]
-        in_path = str(in_dir / f"{fmt_name}.mp4")
+        in_path = str(adapt_dir / f"{fmt_name}.mp4")
         if not os.path.exists(in_path):
-            raise RuntimeError(f"Adapt output missing for {fmt_name}")
+            raise RuntimeError(f"Adapt output missing for {fmt_name} — run adapt first")
         fmt_work = str(work_base / fmt_name)
         os.makedirs(fmt_work, exist_ok=True)
 
         result = await _run_executor_keyed(
             key, processor.overlay_logos,
-            in_path, bullet, show, w, h, str(out_dir), f"{fmt_name}.mp4",
+            in_path, bullet, show, w, h, fmt_work, f"{fmt_name}.mp4",
         )
-        if result == in_path:
-            shutil.copy2(in_path, str(out_dir / f"{fmt_name}.mp4"))
-
+        dest = str(out_dir / f"{fmt_name}.mp4")
+        if result != in_path:
+            shutil.move(result, dest)
+        else:
+            shutil.copy2(in_path, dest)
+        shutil.rmtree(fmt_work, ignore_errors=True)
         done.append(fmt_name)
         bulk_status[ws_id][vid] = {
             "state": "processing", "stage": "logos",
-            "progress": len(done) / len(FORMATS),
-            "done_formats": done,
+            "progress": len(done) / len(FORMATS), "done_formats": done,
         }
 
-    # Clean up logos work dir + adapt stage outputs (no longer needed)
     shutil.rmtree(str(work_base), ignore_errors=True)
-    shutil.rmtree(str(_bulk_ws_dir(ws_id) / "stages" / vid / "adapt"), ignore_errors=True)
-
     bulk_status[ws_id][vid] = {
         "state": "awaiting_approval", "stage": "logos",
         "progress": 1.0, "done_formats": done,
@@ -1578,9 +1607,13 @@ async def _stage_logos(ws_id: str, vid: str, data: dict) -> None:
 
 
 async def _stage_outro(ws_id: str, vid: str, data: dict) -> None:
-    """Stage 3: Chime + outro → final."""
+    """Stage 3: Chime + outro → final. Reads from adapt (logos merged in)."""
     outros = data.get("outros", {})
-    in_dir = _bulk_ws_dir(ws_id) / "stages" / vid / "logos"
+    # Read from adapt outputs (logos already baked in during adapt stage)
+    adapt_dir = _bulk_ws_dir(ws_id) / "stages" / vid / "adapt"
+    logos_dir = _bulk_ws_dir(ws_id) / "stages" / vid / "logos"
+    # Prefer logos dir if it exists (separate logos redo), otherwise adapt
+    in_dir = logos_dir if logos_dir.exists() and any(logos_dir.glob("*.mp4")) else adapt_dir
     final_dir = _bulk_ws_dir(ws_id) / "outputs" / vid
     final_dir.mkdir(parents=True, exist_ok=True)
     work_base = _bulk_ws_dir(ws_id) / "work" / vid / "outro"
@@ -1593,7 +1626,7 @@ async def _stage_outro(ws_id: str, vid: str, data: dict) -> None:
             raise RuntimeError("Cancelled")
         in_path = str(in_dir / f"{fmt_name}.mp4")
         if not os.path.exists(in_path):
-            raise RuntimeError(f"Logos output missing for {fmt_name}")
+            raise RuntimeError(f"Input missing for {fmt_name} — run adapt first")
         fmt_work = str(work_base / fmt_name)
         os.makedirs(fmt_work, exist_ok=True)
 
@@ -1608,16 +1641,17 @@ async def _stage_outro(ws_id: str, vid: str, data: dict) -> None:
         else:
             shutil.copy2(with_chime if with_chime != in_path else in_path, final_path)
 
+        # Delete fmt work dir immediately
+        shutil.rmtree(fmt_work, ignore_errors=True)
         done.append(fmt_name)
         bulk_status[ws_id][vid] = {
             "state": "processing", "stage": "outro",
-            "progress": len(done) / len(FORMATS),
-            "done_formats": done,
+            "progress": len(done) / len(FORMATS), "done_formats": done,
         }
 
-    # Clean up outro work dir + logos stage outputs (finals are in outputs/)
+    # Clean up all stage dirs — only outputs/ remains
     shutil.rmtree(str(work_base), ignore_errors=True)
-    shutil.rmtree(str(_bulk_ws_dir(ws_id) / "stages" / vid / "logos"), ignore_errors=True)
+    shutil.rmtree(str(_bulk_ws_dir(ws_id) / "stages" / vid), ignore_errors=True)
 
     bulk_status[ws_id][vid] = {
         "state": "done", "stage": "outro",
