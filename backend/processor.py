@@ -7,17 +7,61 @@ Performance-optimized:
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
 import math
 import os
 import shutil
+import struct
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger("adapt.processor")
+
+# --- Cancellation support ---
+# Threads can register a "cancel key" (e.g. (ws_id, vid)). Any ffmpeg subprocess
+# launched while a key is set is registered under that key. cancel_key() then
+# terminates all live subprocesses for the given key, which makes the wrapping
+# stage function raise and unwind cleanly.
+_proc_local = threading.local()
+_active_procs: dict[tuple, set] = {}
+_active_lock = threading.Lock()
+_cancelled_keys: set[tuple] = set()
+
+
+def set_cancel_key(key: Optional[tuple]) -> None:
+    _proc_local.key = key
+
+
+def is_cancelled(key: tuple) -> bool:
+    with _active_lock:
+        return key in _cancelled_keys
+
+
+def cancel_key(key: tuple) -> int:
+    """Mark key cancelled and terminate any running ffmpeg subprocesses for it.
+    Returns number of processes signaled."""
+    with _active_lock:
+        _cancelled_keys.add(key)
+        procs = list(_active_procs.get(key, set()))
+    n = 0
+    for p in procs:
+        try:
+            p.terminate()
+            n += 1
+        except Exception:
+            pass
+    return n
+
+
+def clear_cancel(key: tuple) -> None:
+    with _active_lock:
+        _cancelled_keys.discard(key)
+        _active_procs.pop(key, None)
 
 FORMATS: dict[str, dict[str, int]] = {
     "vertical": {"width": 1080, "height": 1920},
@@ -27,15 +71,90 @@ FORMATS: dict[str, dict[str, int]] = {
 }
 
 CHIME_PATH = os.path.join(os.path.dirname(__file__), "assets", "chime.wav")
+_MODELS_DIR = Path(__file__).parent / "models"
+_DNN_NET = None  # module-level cache — loaded once
+
+
+def _get_dnn_face_net():
+    """Load OpenCV SSD ResNet10 face detector, downloading model files on first use."""
+    global _DNN_NET
+    if _DNN_NET is not None:
+        return _DNN_NET
+    import cv2
+    import urllib.request
+
+    _MODELS_DIR.mkdir(exist_ok=True)
+    prototxt = _MODELS_DIR / "face_deploy.prototxt"
+    caffemodel = _MODELS_DIR / "face_res10.caffemodel"
+
+    if not prototxt.exists():
+        logger.info("Downloading face detector prototxt (~3 KB)...")
+        urllib.request.urlretrieve(
+            "https://raw.githubusercontent.com/opencv/opencv/master/"
+            "samples/dnn/face_detector/deploy.prototxt",
+            prototxt,
+        )
+    if not caffemodel.exists():
+        logger.info("Downloading face detector model (~10 MB)...")
+        urllib.request.urlretrieve(
+            "https://github.com/opencv/opencv_3rdparty/raw/"
+            "dnn_samples_face_detector_20170830/"
+            "res10_300x300_ssd_iter_140000.caffemodel",
+            caffemodel,
+        )
+    _DNN_NET = cv2.dnn.readNetFromCaffe(str(prototxt), str(caffemodel))
+    logger.info("OpenCV DNN face detector loaded")
+    return _DNN_NET
+
+
+def _dnn_detect(net, frame_bgr) -> list[tuple]:
+    """Run SSD face detector on a BGR frame.
+    Returns list of (confidence, x1_norm, y1_norm, x2_norm, y2_norm).
+    Coordinates are normalised [0,1] relative to the ORIGINAL frame dimensions.
+    """
+    import cv2
+    h, w = frame_bgr.shape[:2]
+    blob = cv2.dnn.blobFromImage(
+        cv2.resize(frame_bgr, (300, 300)), 1.0, (300, 300),
+        (104.0, 177.0, 123.0), swapRB=False,
+    )
+    net.setInput(blob)
+    out = net.forward()  # shape [1,1,N,7]
+    results = []
+    for i in range(out.shape[2]):
+        conf = float(out[0, 0, i, 2])
+        if conf < 0.45:
+            continue
+        x1 = max(0.0, float(out[0, 0, i, 3]))
+        y1 = max(0.0, float(out[0, 0, i, 4]))
+        x2 = min(1.0, float(out[0, 0, i, 5]))
+        y2 = min(1.0, float(out[0, 0, i, 6]))
+        results.append((conf, x1, y1, x2, y2))
+    return results
 
 
 def _run_ffmpeg(cmd: list[str], desc: str = "") -> subprocess.CompletedProcess:
     logger.info("FFmpeg [%s]: %s", desc, " ".join(cmd))
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        logger.error("FFmpeg error [%s]: %s", desc, result.stderr[-2000:] if result.stderr else "")
-        raise RuntimeError(f"FFmpeg failed ({desc}): {result.stderr[-500:]}")
-    return result
+    key = getattr(_proc_local, "key", None)
+    # Refuse to start if this key has already been cancelled
+    if key is not None and is_cancelled(key):
+        raise RuntimeError(f"Cancelled before {desc}")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if key is not None:
+        with _active_lock:
+            _active_procs.setdefault(key, set()).add(proc)
+    try:
+        stdout, stderr = proc.communicate()
+    finally:
+        if key is not None:
+            with _active_lock:
+                _active_procs.get(key, set()).discard(proc)
+    if proc.returncode != 0:
+        if key is not None and is_cancelled(key):
+            raise RuntimeError(f"Cancelled during {desc}")
+        logger.error("FFmpeg error [%s]: %s", desc, stderr[-2000:] if stderr else "")
+        raise RuntimeError(f"FFmpeg failed ({desc}): {(stderr or '')[-500:]}")
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def _probe_video(video_path: str) -> dict:
@@ -88,153 +207,209 @@ def _escape_ass_path(path: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _detect_face_positions(video_path: str, skip_frames: int = 30) -> list[dict]:
-    """Detect face + eyes using OpenCV + optional MediaPipe GPU.
+    """Detect face + precise eye/nose landmarks for smart crop framing.
 
-    FAST pipeline:
-    1. Extract keyframes only (I-frames) via ffmpeg -skip_frame nokey
-    2. Scale to 240p in-pipe via ffmpeg (no disk I/O — pipe raw frames)
-    3. Detect with MediaPipe if available (GPU), else Haar cascades
-    4. Eye detection via Haar on face ROI
+    Primary: MediaPipe FaceMesh with iris refinement
+      → exact left/right iris centers + nose tip
+      → eye_x/y = real iris midpoint, not a bbox estimate
+    Fallback: OpenCV DNN SSD ResNet10 (bbox only)
+    Last resort: Haar multi-cascade
 
-    Returns list of {frame, cx, cy, eye_x, eye_y, face_top, face_bottom}.
+    Extraction: 3fps CPU pipe at 480p (no hwaccel — videotoolbox corrupts pipe).
+
+    Returns list of {frame, cx, cy, eye_x, eye_y, face_top, face_bottom, nose_x, nose_y}.
     """
     import cv2
     import numpy as np
+    from concurrent.futures import ThreadPoolExecutor
 
     src_w, src_h = _get_video_dimensions(video_path)
     fps = _get_fps(video_path)
 
-    # --- Decide detection resolution ---
-    DET_H = 240
+    import mediapipe as mp_lib
+
+    DET_H = 480
     det_scale = DET_H / src_h
     det_w = int(src_w * det_scale)
-    # Ensure even dims
     if det_w % 2: det_w += 1
-    scale_inv = src_w / det_w
+    scale_f = 1.0 / det_scale
 
-    # --- Try MediaPipe first (much faster, optional GPU) ---
-    mp_detector = None
+    EXTRACT_FPS = 3   # 3fps gives good tracking without too much CPU
+
+    # ── FaceMesh (iris-refined) ───────────────────────────────────────────────
+    face_mesh = None
     try:
-        import mediapipe as mp
-        mp_detector = mp.solutions.face_detection.FaceDetection(
-            model_selection=0,  # 0 = short range (faster)
-            min_detection_confidence=0.5,
+        face_mesh = mp_lib.solutions.face_mesh.FaceMesh(
+            static_image_mode=False,
+            max_num_faces=1,
+            refine_landmarks=True,
+            min_detection_confidence=0.45,
+            min_tracking_confidence=0.45,
         )
-        logger.info("Using MediaPipe face detection (fast)")
-    except Exception:
-        logger.info("MediaPipe unavailable, using Haar cascades")
+        logger.info("Using MediaPipe FaceMesh with iris tracking")
+    except Exception as e:
+        logger.warning("FaceMesh unavailable (%s), using DNN/Haar only", e)
 
-    # Haar as fallback
+    # ── DNN fallback (no iris, but handles more angles) ───────────────────────
+    dnn_net = None
+    try:
+        dnn_net = _get_dnn_face_net()
+    except Exception as e:
+        logger.warning("DNN face detector unavailable: %s", e)
+
+    # ── Haar last resort ──────────────────────────────────────────────────────
     cascade_dir = cv2.data.haarcascades
-    face_cascade = cv2.CascadeClassifier(cascade_dir + "haarcascade_frontalface_alt2.xml")
-    eye_cascade = cv2.CascadeClassifier(cascade_dir + "haarcascade_eye.xml")
+    haar_cascades = []
+    for fname in ("haarcascade_frontalface_alt2.xml",
+                  "haarcascade_frontalface_default.xml",
+                  "haarcascade_profileface.xml"):
+        c = cv2.CascadeClassifier(cascade_dir + fname)
+        if not c.empty():
+            haar_cascades.append(c)
 
-    # --- Extract 1fps at 240p via ffmpeg pipe + parallel detection ---
-    # ffmpeg streams 240p frames, we detect faces in parallel using ThreadPool
-    from concurrent.futures import ThreadPoolExecutor
-
+    # ── Extract frames via CPU pipe (no hwaccel — corrupts bgr24 on macOS) ───
     cmd = [
-        "ffmpeg", "-hwaccel", "videotoolbox",
-        "-i", video_path,
-        "-vf", f"fps=1,scale={det_w}:{DET_H}",
-        "-f", "rawvideo", "-pix_fmt", "bgr24",
-        "-v", "quiet",
-        "pipe:1",
+        "ffmpeg", "-i", video_path,
+        "-vf", f"fps={EXTRACT_FPS},scale={det_w}:{DET_H}:flags=lanczos",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "-v", "error", "pipe:1",
     ]
-    logger.info("Extracting 1fps at %dx%d + parallel detection...", det_w, DET_H)
-
+    logger.info("Extracting %dfps at %dx%d for eye/face tracking...", EXTRACT_FPS, det_w, DET_H)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     frame_size = det_w * DET_H * 3
-
-    # Read all frames first (fast — just buffering raw bytes)
     raw_frames = []
     while True:
-        raw = proc.stdout.read(frame_size)
-        if len(raw) < frame_size:
+        chunk = proc.stdout.read(frame_size)
+        if len(chunk) < frame_size:
             break
-        raw_frames.append(raw)
+        raw_frames.append(chunk)
     proc.stdout.close()
     proc.wait()
+    logger.info("Read %d frames", len(raw_frames))
 
-    logger.info("Read %d frames, detecting faces in parallel...", len(raw_frames))
+    def _best_score(cx, cy, w, h, conf=1.0):
+        """Prefer larger faces higher in frame. Kills shirt false-positives."""
+        return w * h * conf * max(0.0, 1.0 - cy) ** 1.5
 
-    # Detection function for each frame
-    def _detect_one(args):
-        idx, raw = args
-        det_frame = np.frombuffer(raw, dtype=np.uint8).copy().reshape(DET_H, det_w, 3)
-        frame_idx = int(idx * fps)
+    def _make_pos(frame_idx, eye_x, eye_y, cx, cy, nose_x, nose_y, ft, fb):
+        return {
+            "frame": frame_idx,
+            "cx": cx, "cy": cy,
+            "eye_x": eye_x, "eye_y": eye_y,
+            "nose_x": nose_x, "nose_y": nose_y,
+            "face_top": ft, "face_bottom": fb,
+        }
 
-        # MediaPipe
-        if mp_detector is not None:
-            rgb = cv2.cvtColor(det_frame, cv2.COLOR_BGR2RGB)
-            results = mp_detector.process(rgb)
-            if results.detections:
-                candidates = [(d.location_data.relative_bounding_box.height, d)
-                              for d in results.detections
-                              if d.location_data.relative_bounding_box.height >= 0.04
-                              and (d.location_data.relative_bounding_box.ymin +
-                                   d.location_data.relative_bounding_box.height / 2) <= 0.9]
-                if candidates:
-                    _, det = max(candidates, key=lambda x: x[0])
-                    bb = det.location_data.relative_bounding_box
-                    cx = max(0.0, min(1.0, bb.xmin + bb.width / 2))
-                    ft = max(0.0, bb.ymin)
-                    fb = min(1.0, bb.ymin + bb.height)
-                    kps = det.location_data.relative_keypoints
-                    if len(kps) >= 2:
-                        ex = max(0.0, min(1.0, (kps[0].x + kps[1].x) / 2))
-                        ey = max(0.0, min(1.0, (kps[0].y + kps[1].y) / 2))
-                    else:
-                        ex, ey = cx, ft + (fb - ft) * 0.40
-                    return {"frame": frame_idx, "cx": cx, "cy": (ft + fb) / 2,
-                            "eye_x": ex, "eye_y": ey, "face_top": ft, "face_bottom": fb}
+    def _detect_one_frame(idx, frame):
+        frame_idx = int(idx * fps / EXTRACT_FPS)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-        # Haar fallback
-        gray = cv2.cvtColor(det_frame, cv2.COLOR_BGR2GRAY)
-        gray = cv2.equalizeHist(gray)
-        faces = face_cascade.detectMultiScale(gray, scaleFactor=1.2, minNeighbors=3,
-                                               minSize=(int(DET_H * 0.05), int(DET_H * 0.05)))
-        if len(faces) > 0:
-            cands = [(fw * fh, (fx, fy, fw, fh)) for (fx, fy, fw, fh) in faces
-                     if (fy + fh / 2) / DET_H <= 0.9]
-            if cands:
-                _, (dfx, dfy, dfw, dfh) = max(cands, key=lambda c: c[0])
-                ft = (dfy * scale_inv) / src_h
-                fb = ((dfy + dfh) * scale_inv) / src_h
-                cx = ((dfx + dfw / 2) * scale_inv) / src_w
-                ex, ey = cx, ft + (fb - ft) * 0.40
-                return {"frame": frame_idx, "cx": cx, "cy": (ft + fb) / 2,
-                        "eye_x": ex, "eye_y": ey, "face_top": ft, "face_bottom": fb}
+        # ── PRIMARY: FaceMesh iris tracking ───────────────────────────────────
+        res = face_mesh.process(rgb) if face_mesh is not None else None
+        if res is not None and res.multi_face_landmarks:
+            lm = res.multi_face_landmarks[0].landmark
 
-        return None  # no face
+            # Iris centres (landmarks 468=left, 473=right — only with refine_landmarks)
+            # Normalised [0,1] relative to the detection frame (maps to source directly)
+            left_iris  = lm[468]   # left iris centre
+            right_iris = lm[473]   # right iris centre
+            eye_x = (left_iris.x + right_iris.x) / 2
+            eye_y = (left_iris.y + right_iris.y) / 2
 
-    # Note: MediaPipe is not thread-safe, so use sequential for MP, parallel for Haar
-    if mp_detector is not None:
-        results_list = [_detect_one((i, raw)) for i, raw in enumerate(raw_frames)]
-    else:
-        with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
-            results_list = list(pool.map(_detect_one, enumerate(raw_frames)))
+            # Nose tip landmark 1
+            nose = lm[1]
+            nose_x, nose_y = nose.x, nose.y
 
-    # Build positions with carry-forward
-    positions = []
-    last_good = None
+            # Face bounding box from a representative set of landmarks
+            xs = [l.x for l in lm]
+            ys = [l.y for l in lm]
+            ft = max(0.0, min(ys))
+            fb = min(1.0, max(ys))
+            fl = max(0.0, min(xs))
+            fr = min(1.0, max(xs))
+            cx = (fl + fr) / 2
+            cy = (ft + fb) / 2
+
+            # Skip if face centre is too low in frame (likely false detection)
+            if cy > 0.85:
+                pass
+            else:
+                logger.debug("FaceMesh frame %d: eye=(%.2f,%.2f) nose=(%.2f,%.2f)",
+                             frame_idx, eye_x, eye_y, nose_x, nose_y)
+                return _make_pos(frame_idx, eye_x, eye_y, cx, cy, nose_x, nose_y, ft, fb)
+
+        # ── FALLBACK: DNN bbox → estimate eye/nose from proportions ──────────
+        if dnn_net is not None:
+            hits = _dnn_detect(dnn_net, frame)
+            best, best_s = None, 0.0
+            for (conf, x1, y1, x2, y2) in hits:
+                cy = (y1 + y2) / 2
+                if cy > 0.85:
+                    continue
+                s = _best_score((x1+x2)/2, cy, x2-x1, y2-y1, conf)
+                if s > best_s:
+                    best_s, best = s, (x1, y1, x2, y2)
+            if best:
+                x1, y1, x2, y2 = best
+                ft, fb = y1, y2
+                h = fb - ft
+                cx = (x1 + x2) / 2
+                # Estimate: eyes at 30% down bbox, nose at 55%
+                eye_y = ft + h * 0.30
+                nose_y = ft + h * 0.55
+                return _make_pos(frame_idx, cx, eye_y, cx, (ft+fb)/2, cx, nose_y, ft, fb)
+
+        # ── LAST RESORT: Haar ─────────────────────────────────────────────────
+        gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+        best, best_s = None, 0.0
+        for cascade in haar_cascades:
+            for (fx, fy, fw, fh) in cascade.detectMultiScale(
+                    gray, 1.1, 3, minSize=(int(DET_H*0.06), int(DET_H*0.06))):
+                cy_n = (fy + fh/2) / DET_H
+                if cy_n > 0.85:
+                    continue
+                s = _best_score((fx+fw/2)/det_w, cy_n, fw/det_w, fh/DET_H)
+                if s > best_s:
+                    best_s, best = s, (fx, fy, fw, fh)
+        if best:
+            fx, fy, fw, fh = best
+            ft = (fy * scale_f) / src_h
+            fb = ((fy + fh) * scale_f) / src_h
+            h = fb - ft
+            cx = ((fx + fw/2) * scale_f) / src_w
+            eye_y = ft + h * 0.30
+            nose_y = ft + h * 0.55
+            return _make_pos(frame_idx, cx, eye_y, cx, (ft+fb)/2, cx, nose_y, ft, fb)
+
+        return None
+
+    # FaceMesh is NOT thread-safe — process sequentially
+    results_list = [_detect_one_frame(i, np.frombuffer(r, dtype=np.uint8)
+                                       .copy().reshape(DET_H, det_w, 3))
+                    for i, r in enumerate(raw_frames)]
+    if face_mesh is not None:
+        face_mesh.close()
+
+    # Carry-forward last good detection
+    positions, last_good, hit = [], None, 0
     for i, result in enumerate(results_list):
         if result:
             positions.append(result)
             last_good = result
+            hit += 1
         elif last_good:
-            positions.append({**last_good, "frame": int(i * fps)})
-    frame_count = len(raw_frames)
+            positions.append({**last_good, "frame": int(i * fps / EXTRACT_FPS)})
 
-    if mp_detector:
-        mp_detector.close()
+    logger.info("Eye/face tracking: %d/%d frames detected", hit, len(raw_frames))
 
     if not positions:
-        positions.append({"frame": 0, "cx": 0.5, "cy": 0.3,
-                          "eye_x": 0.5, "eye_y": 0.28,
-                          "face_top": 0.15, "face_bottom": 0.45})
-    logger.info("Face detection: %d frames read, %d detections",
-                frame_count, len(positions))
+        logger.warning("No faces detected — using talking-head safe default")
+        positions.append({
+            "frame": 0, "cx": 0.5, "cy": 0.20,
+            "eye_x": 0.5, "eye_y": 0.15,
+            "nose_x": 0.5, "nose_y": 0.25,
+            "face_top": 0.07, "face_bottom": 0.33,
+        })
+
     return positions
 
 
@@ -288,11 +463,16 @@ def _segment_positions(positions: list[dict], threshold_y: float = 0.12,
 def _build_segment(points: list[dict]) -> dict:
     """Collapse a list of keyframe points into one shot position (median)."""
     n = len(points)
-    med = lambda key: sorted(p[key] for p in points)[n // 2]
+    def med(key, default=None):
+        vals = [p[key] for p in points if key in p]
+        if not vals:
+            return default
+        return sorted(vals)[len(vals) // 2]
     return {
-        "eye_x": med("eye_x"), "eye_y": med("eye_y"),
-        "cx": med("cx"), "cy": med("cy"),
-        "face_top": med("face_top"), "face_bottom": med("face_bottom"),
+        "eye_x": med("eye_x", 0.5), "eye_y": med("eye_y", 0.2),
+        "nose_x": med("nose_x", 0.5), "nose_y": med("nose_y", 0.3),
+        "cx": med("cx", 0.5), "cy": med("cy", 0.3),
+        "face_top": med("face_top", 0.05), "face_bottom": med("face_bottom", 0.22),
         "_points": points,
     }
 
@@ -309,12 +489,15 @@ def _smooth_positions(positions: list[dict], window: int = 7) -> list[dict]:
         avg_cy = sum(p["cy"] for p in positions[start:end]) / n
         avg_ex = sum(p.get("eye_x", p["cx"]) for p in positions[start:end]) / n
         avg_ey = sum(p.get("eye_y", p["cy"] - 0.1) for p in positions[start:end]) / n
+        avg_nx = sum(p.get("nose_x", p["cx"]) for p in positions[start:end]) / n
+        avg_ny = sum(p.get("nose_y", p["cy"] + 0.04) for p in positions[start:end]) / n
         avg_top = sum(p.get("face_top", p["cy"] - 0.08) for p in positions[start:end]) / n
         avg_bot = sum(p.get("face_bottom", p["cy"] + 0.08) for p in positions[start:end]) / n
         smoothed.append({
             "frame": positions[i]["frame"],
             "cx": avg_cx, "cy": avg_cy,
             "eye_x": avg_ex, "eye_y": avg_ey,
+            "nose_x": avg_nx, "nose_y": avg_ny,
             "face_top": avg_top, "face_bottom": avg_bot,
         })
     return smoothed
@@ -336,11 +519,21 @@ def _compute_crop_xy(
     is_square = 0.8 <= target_ar <= 1.2
     is_portrait_alt = 0.6 < target_ar < 0.9  # 4:5
 
-    # Eye anchor (primary) + face bounds (safety)
-    eye_x = pos.get("eye_x", pos["cx"])
-    eye_y = pos.get("eye_y", pos["cy"] - 0.1)
-    eye_x_px = int(eye_x * src_w)
-    eye_y_px = int(eye_y * src_h)
+    # ── Attention point: iris midpoint + nose tip weighted blend ─────────────
+    # When FaceMesh provides actual iris coords, eye_x/y are exact iris centres.
+    # Blend with nose_x/y: gives natural "face centre" that follows head rotation
+    # (profile shots shift nose laterally → crop pans toward where they're looking).
+    eye_x  = pos.get("eye_x",  pos["cx"])
+    eye_y  = pos.get("eye_y",  pos["cy"] - 0.1)
+    nose_x = pos.get("nose_x", eye_x)
+    nose_y = pos.get("nose_y", eye_y + 0.08)
+
+    # 70% iris, 30% nose — keeps eyes as primary anchor while adding nose awareness
+    attn_x = 0.70 * eye_x + 0.30 * nose_x
+    attn_y = 0.70 * eye_y + 0.30 * nose_y
+
+    eye_x_px = int(attn_x * src_w)
+    eye_y_px = int(attn_y * src_h)
 
     face_top_px = int(pos.get("face_top", pos["cy"] - 0.08) * src_h)
     face_bottom_px = int(pos.get("face_bottom", pos["cy"] + 0.08) * src_h)
@@ -389,6 +582,7 @@ def _build_sendcmd_script(
     target_ar: float,
     transition_sec: float = 0.8,
     smooth_alpha: float = 0.15,
+    max_y: int = None,
 ) -> str:
     """Build FFmpeg sendcmd with EMA-smoothed transitions.
 
@@ -402,6 +596,10 @@ def _build_sendcmd_script(
     for i, seg in enumerate(segments):
         t = seg["start_frame"] / fps
         crop_x, crop_y = _compute_crop_xy(seg, src_w, src_h, crop_w, crop_h, target_ar)
+
+        # Apply upper-portion cap before writing any Y position
+        if max_y is not None:
+            crop_y = min(crop_y, max_y)
 
         if i == 0:
             lines.append(f"{t:.3f} crop x {crop_x};")
@@ -418,6 +616,8 @@ def _build_sendcmd_script(
                 cur_y = cur_y * (1 - smooth_alpha) + crop_y * smooth_alpha
                 xi = max(0, min(src_w - crop_w, int(cur_x)))
                 yi = max(0, min(src_h - crop_h, int(cur_y)))
+                if max_y is not None:
+                    yi = min(yi, max_y)
                 lines.append(f"{ti:.3f} crop x {xi};")
                 lines.append(f"{ti:.3f} crop y {yi};")
                 ti += step
@@ -458,51 +658,98 @@ def _face_track_crop(
 
     target_ar = target_width / target_height
 
-    # Check if crop window is wider than source → need zoom
-    needs_zoom = crop_w > src_w
+    # Zoom is needed whenever the output is wider than the source
+    # (e.g. portrait 9:16 → landscape 16:9, or square → landscape).
+    # Without zoom we'd crop a thin horizontal strip and scale it up,
+    # giving poor quality and no useful horizontal framing freedom.
+    needs_zoom = target_width > src_w
 
     if needs_zoom:
-        # ZOOM approach: scale up so width = target_width, then crop height
-        # e.g., 1080x1920 → scale to 1920x3413 → crop 1920x1080 window following face
+        # ── EDITOR-STYLE APPROACH ────────────────────────────────────────────
+        # Think like a human editor:
+        #   1. Zoom source so width fills target (portrait→landscape)
+        #   2. For each detected segment (shot), compute ONE locked crop position
+        #      with face_top at exactly 20% from the top of the frame
+        #   3. Hard-cut to new framing at segment boundaries — no pan/drift
+        #   4. If no face in a segment, hold previous framing or default to top
+        # Result: clean, professional reframing with no jitter.
+        # ─────────────────────────────────────────────────────────────────────
         zoom_w = target_width
         zoom_h = int(src_h * (target_width / src_w))
-        # Ensure even
         if zoom_h % 2: zoom_h += 1
-
-        # After zoom, crop window is target_width x target_height on the zoomed frame
         z_crop_w = target_width
         z_crop_h = target_height
 
-        # Build sendcmd for the ZOOMED dimensions
-        script = _build_sendcmd_script(
-            segments, fps,
-            zoom_w, zoom_h,  # sendcmd operates on zoomed frame
-            z_crop_w, z_crop_h,
-            target_ar,
-        )
+        # Cap: forehead can never be pushed below 50% of zoomed height
+        HARD_CAP_Y = max(0, int(zoom_h * 0.50) - z_crop_h)
+        # Headroom above forehead: 28% of crop height
+        HEAD_MARGIN = int(z_crop_h * 0.28)
+
+        def _seg_crop_y(seg, fallback_y):
+            """Compute locked crop_y for one segment: face_top at 20% from top."""
+            tops = [p["face_top"] for p in seg.get("_points", [])
+                    if p.get("face_top") is not None and p["face_top"] < 0.55]
+            if not tops:
+                return fallback_y
+            # Median face_top across the segment
+            tops.sort()
+            face_top_norm = tops[len(tops) // 2]
+            face_top_px = int(face_top_norm * zoom_h)
+            y = max(0, face_top_px - HEAD_MARGIN)
+            y = min(y, HARD_CAP_Y)
+            return y
+
+        segs = segments or []
+        if not segs:
+            # No segments at all — lock to top portion
+            crop_y0 = int(zoom_h * 0.04)
+            logger.info("Landscape: no segments, fallback crop_y=%d", crop_y0)
+            _run_ffmpeg([
+                "ffmpeg", "-y", "-i", video_path,
+                "-vf", f"scale={zoom_w}:{zoom_h},crop={z_crop_w}:{z_crop_h}:0:{crop_y0}",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+                "-c:a", "aac", "-b:a", "192k",
+                output_path,
+            ], desc="face_track_zoom_crop")
+            return output_path
+
+        # Build per-segment crop positions
+        prev_y = int(zoom_h * 0.04)  # initial fallback
+        seg_ys = []
+        for seg in segs:
+            y = _seg_crop_y(seg, prev_y)
+            seg_ys.append(y)
+            prev_y = y
+            logger.info("Segment start=%d  crop_y=%d  (%.1f%% of zoom_h)",
+                        seg["start_frame"], y, 100 * y / zoom_h)
+
+        # Build sendcmd: instant cut at each segment boundary, locked inside
+        lines = [f"0.000 crop x 0;", f"0.000 crop y {seg_ys[0]};"]
+        for seg, y in zip(segs, seg_ys):
+            t = max(0.001, seg["start_frame"] / fps)
+            lines.append(f"{t:.3f} crop x 0;")
+            lines.append(f"{t:.3f} crop y {y};")
+
         script_path = output_path + ".sendcmd.txt"
         with open(script_path, "w") as f:
-            f.write(script)
+            f.write("\n".join(lines))
 
-        x0, y0 = _compute_crop_xy(segments[0], zoom_w, zoom_h, z_crop_w, z_crop_h, target_ar)
-        escaped_script = _escape_ass_path(script_path)
-
-        # Pipeline: scale up → sendcmd → crop → output
-        # Use libx264 ultrafast — videotoolbox has sendcmd compatibility issues
+        escaped = _escape_ass_path(script_path)
         _run_ffmpeg([
-            "ffmpeg", "-y",
-            "-i", video_path,
+            "ffmpeg", "-y", "-i", video_path,
             "-filter_complex",
             f"scale={zoom_w}:{zoom_h},"
-            f"sendcmd=f={escaped_script},"
-            f"crop=w={z_crop_w}:h={z_crop_h}:x={x0}:y={y0}:exact=1",
+            f"sendcmd=f={escaped},"
+            f"crop=w={z_crop_w}:h={z_crop_h}:x=0:y={seg_ys[0]}:exact=1",
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
             "-c:a", "aac", "-b:a", "192k",
             output_path,
         ], desc="face_track_zoom_crop")
+        os.remove(script_path)
+        return output_path
 
     else:
-        # Normal case: source is wide enough, just crop + scale
+        # Normal case: source is wide enough — just crop horizontally + scale
         script = _build_sendcmd_script(segments, fps, src_w, src_h, crop_w, crop_h, target_ar)
         script_path = output_path + ".sendcmd.txt"
         with open(script_path, "w") as f:
@@ -523,8 +770,8 @@ def _face_track_crop(
             output_path,
         ], desc="face_track_crop")
 
-    os.remove(script_path)
-    return output_path
+        os.remove(script_path)
+        return output_path
 
 
 # ---------------------------------------------------------------------------
@@ -722,11 +969,12 @@ class VideoProcessor:
         target_ar = target_width / target_height
         src_ar = src_w / src_h
 
-        # Skip face tracking for vertical→vertical (same aspect, no crop needed)
+        # Skip face tracking for same aspect ratio (just scale)
         if face_track and abs(src_ar - target_ar) < 0.05:
             face_track = False
             logger.info("Same aspect ratio — skipping face tracking, just scale")
 
+        # Compute crop window dimensions for face tracking (may exceed source)
         if src_ar > target_ar:
             crop_h = src_h
             crop_w = int(src_h * target_ar)
@@ -746,11 +994,37 @@ class VideoProcessor:
             except Exception as exc:
                 logger.warning("Face tracking failed (%s), center crop fallback", exc)
 
-        crop_x = (src_w - crop_w) // 2
-        crop_y = (src_h - crop_h) // 2
+        # CENTER CROP — handle 3 cases:
+        # 1. Source wider than target → crop sides
+        # 2. Source taller than target → crop top/bottom
+        # 3. Source narrower (e.g. 9:16 → 16:9) → ZOOM first, then crop top/bottom
+        if src_ar > target_ar:
+            # Source is wider — crop horizontally
+            cw = int(src_h * target_ar)
+            ch = src_h
+            if cw % 2: cw -= 1
+            if ch % 2: ch -= 1
+            cx = (src_w - cw) // 2
+            cy = 0
+            vf = f"crop={cw}:{ch}:{cx}:{cy},scale={target_width}:{target_height}"
+        elif abs(src_ar - target_ar) < 0.05:
+            # Same aspect — just scale
+            vf = f"scale={target_width}:{target_height}"
+        else:
+            # Source is narrower (e.g. portrait → landscape) → ZOOM first
+            # Crop from top portion — faces are in top half, not center
+            zoom_w = target_width
+            zoom_h = int(src_h * (target_width / src_w))
+            if zoom_h % 2: zoom_h += 1
+            # 15% from top: natural head+shoulders framing
+            cy = int(zoom_h * 0.15)
+            cy = max(0, min(zoom_h - target_height, cy))
+            vf = (f"scale={zoom_w}:{zoom_h},"
+                  f"crop={target_width}:{target_height}:0:{cy}")
+
         _run_ffmpeg([
             "ffmpeg", "-y", "-i", video_path,
-            "-vf", f"crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={target_width}:{target_height}",
+            "-vf", vf,
             "-c:v", "h264_videotoolbox", "-b:v", "8M",
             "-c:a", "aac", "-b:a", "192k",
             out,
@@ -883,23 +1157,22 @@ class VideoProcessor:
         fade_dur = 0.8
 
         if has_bullet:
-            inputs += ["-i", bullet_logo]
-            # loop=-1 → infinite looping frames; setpts resets timeline so fade timing is correct
+            # -loop 1 at input level: loops the still image. shortest=1 on overlay
+            # ensures output ends with the video, not the infinite logo stream.
+            inputs += ["-loop", "1", "-i", bullet_logo]
             filter_parts.append(
-                f"[{idx}:v]loop=loop=-1:size=1:start=0,setpts=N/FRAME_RATE/TB,"
-                f"scale=w={max_w}:h={max_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                f"[{idx}:v]scale=w={max_w}:h={max_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
                 f"format=rgba,fade=in:st={fade_start}:d={fade_dur}:alpha=1[bl];"
-                f"{stream}[bl]overlay={margin}:{margin}:enable='gte(t,{fade_start})'[v{idx}]")
+                f"{stream}[bl]overlay={margin}:{margin}:enable='gte(t,{fade_start})':shortest=1[v{idx}]")
             stream = f"[v{idx}]"
             idx += 1
 
         if has_show:
-            inputs += ["-i", show_logo]
+            inputs += ["-loop", "1", "-i", show_logo]
             filter_parts.append(
-                f"[{idx}:v]loop=loop=-1:size=1:start=0,setpts=N/FRAME_RATE/TB,"
-                f"scale=w={max_w}:h={max_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                f"[{idx}:v]scale=w={max_w}:h={max_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
                 f"format=rgba,fade=in:st={fade_start}:d={fade_dur}:alpha=1[sl];"
-                f"{stream}[sl]overlay=W-w-{margin}:{margin}:enable='gte(t,{fade_start})'[v{idx}]")
+                f"{stream}[sl]overlay=W-w-{margin}:{margin}:enable='gte(t,{fade_start})':shortest=1[v{idx}]")
             stream = f"[v{idx}]"
             idx += 1
 
@@ -1056,3 +1329,267 @@ class VideoProcessor:
             return final
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Editor pass — motion-aware highlight selection (trailer editor logic)
+# ---------------------------------------------------------------------------
+
+def _compute_motion_profile(video_path: str) -> dict[int, float]:
+    """Extract 1fps grayscale frames via pipe, compute per-second motion scores."""
+    cmd = [
+        "ffmpeg", "-y", "-i", video_path,
+        "-vf", "fps=1,scale=160:90,format=gray",
+        "-f", "rawvideo", "-",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, timeout=300)
+        raw = result.stdout
+    except Exception as exc:
+        logger.warning("Motion profile failed: %s", exc)
+        return {}
+
+    frame_size = 160 * 90
+    n_frames = len(raw) // frame_size
+    profile: dict[int, float] = {}
+    prev = None
+    for i in range(n_frames):
+        frame = raw[i * frame_size:(i + 1) * frame_size]
+        if prev is not None:
+            diff = sum(abs(a - b) for a, b in zip(frame, prev)) / frame_size
+            profile[i] = diff
+        else:
+            profile[i] = 0.0
+        prev = frame
+    return profile
+
+
+def _clip_motion_score(clip: dict, profile: dict[int, float]) -> float:
+    start = int(clip["start"])
+    end = int(clip["start"] + clip["duration"])
+    vals = [profile.get(s, 0.0) for s in range(start, max(end, start + 1))]
+    return sum(vals) / len(vals) if vals else 0.0
+
+
+def _detect_speech_clips(video_path: str, min_dur: float = 0.5,
+                          max_dur: float = 7.0, merge_gap: float = 0.5) -> list[dict]:
+    """One silencedetect pass → speech bursts → merge close gaps → split long clips."""
+    cmd = [
+        "ffmpeg", "-y", "-i", video_path,
+        "-af", "silencedetect=noise=-30dB:duration=0.4",
+        "-f", "null", "-",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        stderr = result.stderr
+    except Exception as exc:
+        logger.warning("silencedetect failed: %s", exc)
+        total = _get_duration(video_path)
+        return [{"start": 0.0, "duration": min(total, max_dur)}]
+
+    silences: list[dict] = []
+    silence_start: float | None = None
+    for line in stderr.splitlines():
+        if "silence_start" in line:
+            try:
+                silence_start = float(line.split("silence_start:")[1].strip().split()[0])
+            except Exception:
+                pass
+        elif "silence_end" in line and silence_start is not None:
+            try:
+                parts = line.split("silence_end:")[1].strip().split()
+                silence_end = float(parts[0])
+                silences.append({"start": silence_start, "end": silence_end})
+                silence_start = None
+            except Exception:
+                pass
+
+    total = _get_duration(video_path)
+
+    # Build speech segments from gaps between silences
+    speech: list[dict] = []
+    cur = 0.0
+    for s in silences:
+        if s["start"] > cur + 0.05:
+            speech.append({"start": cur, "end": s["start"]})
+        cur = s["end"]
+    if cur < total - 0.1:
+        speech.append({"start": cur, "end": total})
+
+    if not speech:
+        return [{"start": 0.0, "duration": min(total, max_dur)}]
+
+    # Merge close speech bursts
+    merged: list[dict] = []
+    acc = speech[0].copy()
+    for seg in speech[1:]:
+        if seg["start"] - acc["end"] <= merge_gap:
+            acc["end"] = seg["end"]
+        else:
+            merged.append(acc)
+            acc = seg.copy()
+    merged.append(acc)
+
+    # Split long clips and filter short ones
+    clips: list[dict] = []
+    for seg in merged:
+        dur = seg["end"] - seg["start"]
+        if dur < min_dur:
+            continue
+        if dur <= max_dur:
+            clips.append({"start": seg["start"], "duration": dur})
+        else:
+            # Split into max_dur chunks
+            pos = seg["start"]
+            while pos < seg["end"] - min_dur:
+                chunk = min(max_dur, seg["end"] - pos)
+                clips.append({"start": pos, "duration": chunk})
+                pos += chunk
+
+    return clips if clips else [{"start": 0.0, "duration": min(total, max_dur)}]
+
+
+def _get_frame_hash(video_path: str, timestamp: float) -> int:
+    """56-bit dHash of the frame at `timestamp`."""
+    cmd = [
+        "ffmpeg", "-y", "-ss", str(timestamp), "-i", video_path,
+        "-frames:v", "1", "-vf", "scale=9:8,format=gray",
+        "-f", "rawvideo", "-",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, timeout=10)
+        raw = result.stdout[:72]
+        if len(raw) < 72:
+            return 0
+    except Exception:
+        return 0
+
+    bits = 0
+    for row in range(8):
+        for col in range(8):
+            px = raw[row * 9 + col]
+            nx = raw[row * 9 + col + 1]
+            bits = (bits << 1) | (1 if px < nx else 0)
+    return bits
+
+
+def _hash_similarity(h1: int, h2: int) -> float:
+    xor = h1 ^ h2
+    bits_set = bin(xor).count("1")
+    return 1.0 - bits_set / 56.0
+
+
+def _score_clip(clip: dict, total_dur: float, motion_profile: dict[int, float],
+                motion_max: float) -> float:
+    motion = _clip_motion_score(clip, motion_profile)
+    motion_norm = (motion / motion_max) if motion_max > 0 else 0.0
+    position_score = clip["start"] / total_dur if total_dur > 0 else 0.5
+    dur = clip["duration"]
+    ideal_len_score = 1.0 - abs(dur - 4.0) / 7.0  # peak at 4s
+    ideal_len_score = max(0.0, ideal_len_score)
+    return 0.40 * motion_norm + 0.30 * position_score + 0.30 * ideal_len_score
+
+
+def _filter_concat(video_path: str, clips: list[dict], work_dir: str) -> str:
+    """Concat clips using filter_complex trim+setpts — perfect A/V sync, no drift."""
+    if not clips:
+        return video_path
+
+    out_path = os.path.join(work_dir, "edited_master.mp4")
+    n = len(clips)
+    parts: list[str] = []
+    for i, clip in enumerate(clips):
+        s = clip["start"]
+        e = s + clip["duration"]
+        parts.append(f"[0:v]trim=start={s}:end={e},setpts=PTS-STARTPTS[v{i}]")
+        parts.append(f"[0:a]atrim=start={s}:end={e},asetpts=PTS-STARTPTS[a{i}]")
+
+    v_inputs = "".join(f"[v{i}]" for i in range(n))
+    a_inputs = "".join(f"[a{i}]" for i in range(n))
+    concat_chain = f"{v_inputs}{a_inputs}concat=n={n}:v=1:a=1[outv][outa]"
+    full_filter = ";".join(parts) + ";" + concat_chain
+
+    _run_ffmpeg([
+        "ffmpeg", "-y", "-i", video_path,
+        "-filter_complex", full_filter,
+        "-map", "[outv]", "-map", "[outa]",
+        "-c:v", "h264_videotoolbox", "-b:v", "10M",
+        "-c:a", "aac", "-b:a", "192k",
+        out_path,
+    ], desc="filter_concat")
+    return out_path
+
+
+def analyze_and_edit(video_path: str, work_dir: str,
+                     max_clips: int = 15, max_total_sec: float = 75.0,
+                     min_clip_gap: float = 25.0) -> str:
+    """Trailer-editor pass: pick the most exciting speech clips, deduplicate, hook first."""
+    os.makedirs(work_dir, exist_ok=True)
+    total = _get_duration(video_path)
+
+    # 1. Motion profile (visual excitement)
+    motion_profile = _compute_motion_profile(video_path)
+    motion_max = max(motion_profile.values(), default=1.0) or 1.0
+
+    # 2. Speech-driven clips (silence detection)
+    clips = _detect_speech_clips(video_path)
+    logger.info("Editor pass: %d speech clips detected", len(clips))
+
+    if not clips:
+        return video_path
+
+    # 3. Score each clip
+    for clip in clips:
+        clip["score"] = _score_clip(clip, total, motion_profile, motion_max)
+
+    # 4. Visual deduplication (dHash) — parallel, capped at 4 workers
+    hashes: dict[int, int] = {}
+    def _hash_clip(i_clip):
+        i, clip = i_clip
+        mid = clip["start"] + clip["duration"] / 2
+        return i, _get_frame_hash(video_path, mid)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        for i, h in ex.map(_hash_clip, enumerate(clips)):
+            hashes[i] = h
+
+    # 5. Greedy select by score — skip duplicates and temporal-variety violations
+    sorted_clips = sorted(enumerate(clips), key=lambda x: -x[1]["score"])
+    selected_indices: list[int] = []
+    selected_clips: list[dict] = []
+    total_sec = 0.0
+
+    for idx, clip in sorted_clips:
+        if len(selected_clips) >= max_clips:
+            break
+        if total_sec + clip["duration"] > max_total_sec:
+            continue
+        # Temporal variety: no clip too close to an already-selected one
+        start = clip["start"]
+        too_close = any(abs(start - sc["start"]) < min_clip_gap for sc in selected_clips)
+        if too_close:
+            continue
+        # Visual dedup
+        h = hashes.get(idx, 0)
+        too_similar = any(
+            _hash_similarity(h, hashes.get(si, 0)) > 0.85
+            for si in selected_indices
+        )
+        if too_similar:
+            continue
+        selected_indices.append(idx)
+        selected_clips.append(clip)
+        total_sec += clip["duration"]
+
+    if not selected_clips:
+        return video_path
+
+    # 6. Hook first (highest score), rest chronological
+    hook = max(selected_clips, key=lambda c: c["score"])
+    rest = sorted([c for c in selected_clips if c is not hook], key=lambda c: c["start"])
+    final_order = [hook] + rest
+
+    logger.info("Editor pass: %d clips selected, %.1fs total", len(final_order), total_sec)
+
+    # 7. Concat via filter_complex
+    return _filter_concat(video_path, final_order, work_dir)

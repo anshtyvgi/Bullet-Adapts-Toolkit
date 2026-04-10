@@ -2,4 +2,6 @@ fastapi
 uvicorn[standard]
 python-multipart
 pydantic
+mediapipe
+opencv-python
 # openai-whisper  # optional - uncomment to enable real transcription

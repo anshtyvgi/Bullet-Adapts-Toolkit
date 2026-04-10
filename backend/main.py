@@ -19,7 +19,8 @@ from models import (
     ProjectCreate,
     UploadVideosRequest,
 )
-from processor import FORMATS, VideoProcessor, _detect_and_segment
+import processor as processor_mod
+from processor import FORMATS, VideoProcessor, _detect_and_segment, analyze_and_edit
 
 # ---------------------------------------------------------------------------
 # Config
@@ -1050,6 +1051,21 @@ BULK_DIR.mkdir(parents=True, exist_ok=True)
 
 # In-memory status: { ws_id: { video_id: { state, progress, done_formats, error } } }
 bulk_status: dict[str, dict] = {}
+# Track running asyncio tasks per (ws_id, video_id) so we can cancel them
+bulk_tasks: dict[tuple, "asyncio.Task"] = {}
+
+
+async def _run_executor_keyed(key: tuple, fn, *args):
+    """run_in_executor wrapper that sets processor's thread-local cancel key
+    so any ffmpeg subprocess started inside `fn` is registered for cancellation."""
+    loop = asyncio.get_event_loop()
+    def _wrapped():
+        processor_mod.set_cancel_key(key)
+        try:
+            return fn(*args)
+        finally:
+            processor_mod.set_cancel_key(None)
+    return await loop.run_in_executor(None, _wrapped)
 
 
 def _bulk_ws_dir(ws_id: str) -> Path:
@@ -1114,6 +1130,25 @@ async def bulk_get(ws_id: str) -> dict:
             info["progress"] = mem[vid].get("progress", 0)
             info["done_formats"] = mem[vid].get("done_formats", [])
             info["error"] = mem[vid].get("error")
+            info["stage"] = mem[vid].get("stage")
+
+        # Per-stage info: outputs + approval
+        info["stages"] = {
+            "adapt": {
+                "outputs": _stage_outputs(ws_id, vid, "adapt"),
+                "approved": _is_approved(ws_id, vid, "adapt"),
+            },
+            "logos": {
+                "outputs": _stage_outputs(ws_id, vid, "logos"),
+                "approved": _is_approved(ws_id, vid, "logos"),
+            },
+            "outro": {
+                "outputs": {f.stem: {"size_mb": round(f.stat().st_size / (1024*1024), 1)}
+                            for f in (_bulk_ws_dir(ws_id) / "outputs" / vid).glob("*.mp4")
+                            if (_bulk_ws_dir(ws_id) / "outputs" / vid).exists()},
+                "approved": _is_approved(ws_id, vid, "outro"),
+            },
+        }
     return data
 
 
@@ -1125,6 +1160,58 @@ async def bulk_delete(ws_id: str):
     bulk_status.pop(ws_id, None)
 
 
+@app.delete("/bulk/{ws_id}/video/{video_id}", status_code=204, response_class=Response)
+async def bulk_delete_video(ws_id: str, video_id: str):
+    """Delete a single video and all its outputs from the workspace."""
+    key = (ws_id, video_id)
+    processor_mod.cancel_key(key)
+    task = bulk_tasks.pop(key, None)
+    if task and not task.done():
+        task.cancel()
+    processor_mod.clear_cancel(key)
+    # Remove from in-memory status
+    bulk_status.get(ws_id, {}).pop(video_id, None)
+    # Remove from workspace JSON
+    data = _load_bulk_ws(ws_id)
+    vid_info = data["videos"].pop(video_id, None)
+    _save_bulk_ws(ws_id, data)
+    # Delete files: uploaded video, stage outputs, work dir
+    if vid_info:
+        src = _bulk_ws_dir(ws_id) / "videos" / vid_info.get("filename", "")
+        if src.exists():
+            src.unlink(missing_ok=True)
+    stages_dir = _bulk_ws_dir(ws_id) / "stages" / video_id
+    work_dir = _bulk_ws_dir(ws_id) / "work" / video_id
+    shutil.rmtree(stages_dir, ignore_errors=True)
+    shutil.rmtree(work_dir, ignore_errors=True)
+
+
+@app.delete("/bulk/{ws_id}/videos/all", status_code=204, response_class=Response)
+async def bulk_delete_all_videos(ws_id: str):
+    """Delete all videos from the workspace (keep workspace settings/logos)."""
+    # Cancel all running tasks
+    for (wid, vid) in list(bulk_tasks.keys()):
+        if wid != ws_id:
+            continue
+        key = (ws_id, vid)
+        processor_mod.cancel_key(key)
+        task = bulk_tasks.pop(key, None)
+        if task and not task.done():
+            task.cancel()
+        processor_mod.clear_cancel(key)
+    bulk_status.pop(ws_id, None)
+    data = _load_bulk_ws(ws_id)
+    data["videos"] = {}
+    _save_bulk_ws(ws_id, data)
+    # Wipe stages + work dirs
+    stages_dir = _bulk_ws_dir(ws_id) / "stages"
+    work_dir = _bulk_ws_dir(ws_id) / "work"
+    videos_dir = _bulk_ws_dir(ws_id) / "videos"
+    shutil.rmtree(stages_dir, ignore_errors=True)
+    shutil.rmtree(work_dir, ignore_errors=True)
+    shutil.rmtree(videos_dir, ignore_errors=True)
+
+
 @app.post("/bulk/{ws_id}/settings")
 async def bulk_update_settings(ws_id: str, body: dict) -> dict:
     data = _load_bulk_ws(ws_id)
@@ -1132,6 +1219,65 @@ async def bulk_update_settings(ws_id: str, body: dict) -> dict:
         data["face_track"] = bool(body["face_track"])
     _save_bulk_ws(ws_id, data)
     return {"face_track": data.get("face_track", True)}
+
+
+async def _auto_run_stage(ws_id: str, video_id: str, stage: str, data: dict | None = None) -> None:
+    """Queue a stage task for a video — used for auto-start on upload and after approval."""
+    if data is None:
+        data = _load_bulk_ws(ws_id)
+    vid_info = data["videos"].get(video_id)
+    if not vid_info:
+        return
+
+    key = (ws_id, video_id)
+    # Cancel any prior task
+    prior = bulk_tasks.get(key)
+    if prior and not prior.done():
+        processor_mod.cancel_key(key)
+        prior.cancel()
+    processor_mod.clear_cancel(key)
+
+    bulk_status.setdefault(ws_id, {})[video_id] = {
+        "state": "queued", "stage": stage, "progress": 0, "done_formats": [],
+    }
+
+    async def _runner(v=video_id, s=stage, d=data):
+        k = (ws_id, v)
+        async with _get_bulk_sem():
+            try:
+                if s == "adapt":
+                    await _stage_adapt(ws_id, v, d["videos"][v]["path"], d)
+                elif s == "logos":
+                    fresh = _load_bulk_ws(ws_id)
+                    await _stage_logos(ws_id, v, fresh)
+                elif s == "outro":
+                    fresh = _load_bulk_ws(ws_id)
+                    await _stage_outro(ws_id, v, fresh)
+            except asyncio.CancelledError:
+                processor_mod.cancel_key(k)
+                bulk_status[ws_id][v] = {
+                    "state": "cancelled", "stage": s, "progress": 0,
+                    "done_formats": [], "error": "Cancelled by user",
+                }
+                raise
+            except Exception as exc:
+                if processor_mod.is_cancelled(k):
+                    bulk_status[ws_id][v] = {
+                        "state": "cancelled", "stage": s, "progress": 0,
+                        "done_formats": [], "error": "Cancelled by user",
+                    }
+                else:
+                    logger.exception("Auto stage %s failed: %s", s, v)
+                    bulk_status[ws_id][v] = {
+                        "state": "error", "stage": s, "progress": 0,
+                        "done_formats": [], "error": str(exc),
+                    }
+            finally:
+                processor_mod.clear_cancel(k)
+                bulk_tasks.pop(k, None)
+
+    task = asyncio.create_task(_runner())
+    bulk_tasks[key] = task
 
 
 @app.post("/bulk/{ws_id}/upload-videos")
@@ -1154,6 +1300,11 @@ async def bulk_upload_videos(ws_id: str, files: list[UploadFile]) -> dict:
         }
         added.append(vid)
     _save_bulk_ws(ws_id, data)
+
+    # Auto-start adapt for every newly uploaded video in parallel
+    for vid in added:
+        await _auto_run_stage(ws_id, vid, "adapt", data)
+
     return {"added": len(added)}
 
 
@@ -1235,94 +1386,514 @@ _bulk_sem: Optional[asyncio.Semaphore] = None
 def _get_bulk_sem() -> asyncio.Semaphore:
     global _bulk_sem
     if _bulk_sem is None:
-        _bulk_sem = asyncio.Semaphore(2)
+        _bulk_sem = asyncio.Semaphore(5)  # 5 auto-concurrent
     return _bulk_sem
 
 
 async def _bulk_process_video(ws_id: str, vid: str, video_path: str, data: dict) -> None:
+    """Legacy: full pipeline. Kept for backwards compat. Stages now run separately."""
     async with _get_bulk_sem():
-        # Transition from queued → processing once we acquire the semaphore
-        bulk_status[ws_id][vid] = {"state": "processing", "progress": 0, "done_formats": []}
+        bulk_status[ws_id][vid] = {"state": "processing", "progress": 0, "done_formats": [], "stage": "all"}
         try:
-            out_dir = _bulk_ws_dir(ws_id) / "outputs" / vid
-            out_dir.mkdir(parents=True, exist_ok=True)
-            work_base = _bulk_ws_dir(ws_id) / "work" / vid
-            work_base.mkdir(parents=True, exist_ok=True)
-
-            bullet = data.get("bullet_logo")
-            show = data.get("show_logo")
-            outros = data.get("outros", {})
-            done_formats = []
-
-            loop = asyncio.get_event_loop()
-            face_track = data.get("face_track", True)
-
-            # Detect faces ONCE, reuse for all 4 formats
-            cached_segments = None
-            if face_track:
-                bulk_status[ws_id][vid]["progress"] = 0.02  # show "detecting faces"
-                try:
-                    cached_segments = await loop.run_in_executor(
-                        None, _detect_and_segment, video_path)
-                    logger.info("Face detection done for %s: %d segments", vid, len(cached_segments[0]))
-                except Exception as exc:
-                    logger.warning("Face detection failed (%s), using center crop", exc)
-                    face_track = False
-
-            for fi, (fmt_name, dims) in enumerate(FORMATS.items()):
-                w, h = dims["width"], dims["height"]
-                fmt_work = str(work_base / fmt_name)
-                os.makedirs(fmt_work, exist_ok=True)
-
-                def _update_sub(step: int, fmt_i: int = fi):
-                    pct = (fmt_i + step / 4) / len(FORMATS)
-                    bulk_status[ws_id][vid]["progress"] = max(0.05, pct)
-
-                _update_sub(0)
-
-                # 1. Crop (reuse cached face positions)
-                cropped = await loop.run_in_executor(
-                    None, processor.crop_video, video_path, w, h, fmt_work, "cropped.mp4",
-                    face_track, cached_segments)
-                _update_sub(1)
-
-                # 2. Logos
-                with_logos = await loop.run_in_executor(
-                    None, processor.overlay_logos, cropped, bullet, show, w, h, fmt_work, "logos.mp4")
-                current = with_logos if with_logos != cropped else cropped
-                _update_sub(2)
-
-                # 3. Chime
-                with_chime = await loop.run_in_executor(None, processor.add_chime, current, fmt_work)
-                _update_sub(3)
-
-                # 4. Outro
-                outro_path = outros.get(fmt_name)
-                final_path = str(out_dir / f"{fmt_name}.mp4")
-                with_outro = await loop.run_in_executor(
-                    None, processor.append_outro, with_chime, outro_path, fmt_work)
-
-                # Move/copy to output
-                if with_outro != with_chime:
-                    shutil.move(with_outro, final_path)
-                else:
-                    shutil.copy2(with_chime, final_path)
-
-                done_formats.append(fmt_name)
-                bulk_status[ws_id][vid] = {
-                    "state": "processing", "progress": len(done_formats) / len(FORMATS),
-                    "done_formats": done_formats,
-                }
-
-            bulk_status[ws_id][vid] = {
-                "state": "done", "progress": 1.0, "done_formats": done_formats,
-            }
-            logger.info("Bulk: finished %s", vid)
+            await _stage_adapt(ws_id, vid, video_path, data)
+            await _stage_logos(ws_id, vid, data)
+            await _stage_outro(ws_id, vid, data)
+            bulk_status[ws_id][vid] = {"state": "done", "progress": 1.0, "done_formats": list(FORMATS.keys()), "stage": "outro"}
         except Exception as exc:
             logger.exception("Bulk processing failed: %s", vid)
             bulk_status[ws_id][vid] = {
                 "state": "error", "progress": 0, "done_formats": [], "error": str(exc),
             }
+
+
+# ---------------------------------------------------------------------------
+# 3-Stage approval-gated pipeline
+# ---------------------------------------------------------------------------
+# Stage outputs:
+#   stages/{vid}/adapt/{format}.mp4    — face-tracked crop only
+#   stages/{vid}/logos/{format}.mp4    — adapt + logos
+#   outputs/{vid}/{format}.mp4         — final (with chime + outro)
+
+def _stage_dir_bulk(ws_id: str, vid: str, stage: str) -> Path:
+    d = _bulk_ws_dir(ws_id) / "stages" / vid / stage
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _approval_path(ws_id: str, vid: str, stage: str) -> Path:
+    return _bulk_ws_dir(ws_id) / "stages" / vid / f"_approved_{stage}"
+
+
+def _is_approved(ws_id: str, vid: str, stage: str) -> bool:
+    return _approval_path(ws_id, vid, stage).exists()
+
+
+def _stage_outputs(ws_id: str, vid: str, stage: str) -> dict:
+    """Return {format: {size_mb}} for files that exist in this stage."""
+    d = _bulk_ws_dir(ws_id) / "stages" / vid / stage
+    if not d.exists():
+        return {}
+    out = {}
+    for f in d.iterdir():
+        if f.suffix == ".mp4":
+            out[f.stem] = {"size_mb": round(f.stat().st_size / (1024 * 1024), 1)}
+    return out
+
+
+async def _stage_adapt(ws_id: str, vid: str, video_path: str, data: dict) -> None:
+    """Stage 1: Editor pass → smart crop to all 4 formats (skips same-AR formats)."""
+    out_dir = _stage_dir_bulk(ws_id, vid, "adapt")
+    work_base = _bulk_ws_dir(ws_id) / "work" / vid / "adapt"
+    work_base.mkdir(parents=True, exist_ok=True)
+
+    key = (ws_id, vid)
+    face_track = data.get("face_track", True)
+
+    # ── Editor pass: speech-driven highlight selection, hook first ──────────
+    _set_status(ws_id, vid, "processing", "adapt", 0.01, [], "editing")
+    editor_work = str(work_base / "editor")
+    os.makedirs(editor_work, exist_ok=True)
+    try:
+        edit_path = await _run_executor_keyed(key, analyze_and_edit, video_path, editor_work)
+    except Exception as exc:
+        if processor_mod.is_cancelled(key):
+            raise
+        logger.warning("Editor pass failed (%s), using original", exc)
+        edit_path = video_path
+
+    # ── Detect which formats need real crop vs simple scale ────────────────
+    try:
+        edit_w, edit_h = processor_mod._get_video_dimensions(edit_path)
+        edit_ar = edit_w / edit_h if edit_h else 1.0
+    except Exception:
+        edit_ar = None
+
+    needs_crop = {
+        fmt: dims for fmt, dims in FORMATS.items()
+        if edit_ar is None or abs((dims["width"] / dims["height"]) - edit_ar) > 0.05
+    }
+
+    # ── Face detection only for formats that actually need a crop ──────────
+    cached_segments = None
+    if face_track and needs_crop:
+        _set_status(ws_id, vid, "processing", "adapt", 0.12, [], "face_scan")
+        try:
+            cached_segments = await _run_executor_keyed(key, _detect_and_segment, edit_path)
+        except Exception as exc:
+            if processor_mod.is_cancelled(key):
+                raise
+            logger.warning("Face detection failed (%s), center crop fallback", exc)
+            face_track = False
+
+    # ── Per-format render ──────────────────────────────────────────────────
+    done: list[str] = []
+    for fi, (fmt_name, dims) in enumerate(FORMATS.items()):
+        if processor_mod.is_cancelled(key):
+            raise RuntimeError("Cancelled")
+        w, h = dims["width"], dims["height"]
+        out_path = str(out_dir / f"{fmt_name}.mp4")
+        os.makedirs(str(work_base / fmt_name), exist_ok=True)
+
+        _set_status(ws_id, vid, "processing", "adapt",
+                    0.12 + (fi / len(FORMATS)) * 0.88, done, fmt_name)
+
+        if fmt_name not in needs_crop and edit_ar is not None:
+            # Source already matches this AR — simple scale, no crop overhead
+            await _run_executor_keyed(
+                key, processor_mod._run_ffmpeg,
+                ["ffmpeg", "-y", "-i", edit_path,
+                 "-vf", f"scale={w}:{h}",
+                 "-c:v", "h264_videotoolbox", "-b:v", "8M",
+                 "-c:a", "aac", "-b:a", "192k", out_path],
+                f"scale_{fmt_name}",
+            )
+        else:
+            await _run_executor_keyed(
+                key, processor.crop_video, edit_path, w, h, str(out_dir),
+                f"{fmt_name}.mp4", face_track, cached_segments,
+            )
+        done.append(fmt_name)
+
+    bulk_status[ws_id][vid] = {
+        "state": "awaiting_approval", "stage": "adapt",
+        "progress": 1.0, "done_formats": done,
+    }
+
+
+def _set_status(ws_id: str, vid: str, state: str, stage: str,
+                progress: float, done_formats: list, step: str = "") -> None:
+    bulk_status.setdefault(ws_id, {})[vid] = {
+        **bulk_status[ws_id].get(vid, {}),
+        "state": state, "stage": stage,
+        "progress": progress, "done_formats": done_formats, "step": step,
+    }
+
+
+async def _stage_logos(ws_id: str, vid: str, data: dict) -> None:
+    """Stage 2: Overlay logos on each adapt output."""
+    bullet = data.get("bullet_logo")
+    show = data.get("show_logo")
+    in_dir = _bulk_ws_dir(ws_id) / "stages" / vid / "adapt"
+    out_dir = _stage_dir_bulk(ws_id, vid, "logos")
+    work_base = _bulk_ws_dir(ws_id) / "work" / vid / "logos"
+    work_base.mkdir(parents=True, exist_ok=True)
+
+    key = (ws_id, vid)
+    done = []
+    for fi, (fmt_name, dims) in enumerate(FORMATS.items()):
+        if processor_mod.is_cancelled(key):
+            raise RuntimeError("Cancelled")
+        w, h = dims["width"], dims["height"]
+        in_path = str(in_dir / f"{fmt_name}.mp4")
+        if not os.path.exists(in_path):
+            raise RuntimeError(f"Adapt output missing for {fmt_name}")
+        fmt_work = str(work_base / fmt_name)
+        os.makedirs(fmt_work, exist_ok=True)
+
+        result = await _run_executor_keyed(
+            key, processor.overlay_logos,
+            in_path, bullet, show, w, h, str(out_dir), f"{fmt_name}.mp4",
+        )
+        if result == in_path:
+            shutil.copy2(in_path, str(out_dir / f"{fmt_name}.mp4"))
+
+        done.append(fmt_name)
+        bulk_status[ws_id][vid] = {
+            "state": "processing", "stage": "logos",
+            "progress": len(done) / len(FORMATS),
+            "done_formats": done,
+        }
+
+    bulk_status[ws_id][vid] = {
+        "state": "awaiting_approval", "stage": "logos",
+        "progress": 1.0, "done_formats": done,
+    }
+
+
+async def _stage_outro(ws_id: str, vid: str, data: dict) -> None:
+    """Stage 3: Chime + outro → final."""
+    outros = data.get("outros", {})
+    in_dir = _bulk_ws_dir(ws_id) / "stages" / vid / "logos"
+    final_dir = _bulk_ws_dir(ws_id) / "outputs" / vid
+    final_dir.mkdir(parents=True, exist_ok=True)
+    work_base = _bulk_ws_dir(ws_id) / "work" / vid / "outro"
+    work_base.mkdir(parents=True, exist_ok=True)
+
+    key = (ws_id, vid)
+    done = []
+    for fi, (fmt_name, dims) in enumerate(FORMATS.items()):
+        if processor_mod.is_cancelled(key):
+            raise RuntimeError("Cancelled")
+        in_path = str(in_dir / f"{fmt_name}.mp4")
+        if not os.path.exists(in_path):
+            raise RuntimeError(f"Logos output missing for {fmt_name}")
+        fmt_work = str(work_base / fmt_name)
+        os.makedirs(fmt_work, exist_ok=True)
+
+        with_chime = await _run_executor_keyed(key, processor.add_chime, in_path, fmt_work)
+        outro_path = outros.get(fmt_name)
+        with_outro = await _run_executor_keyed(
+            key, processor.append_outro, with_chime, outro_path, fmt_work,
+        )
+        final_path = str(final_dir / f"{fmt_name}.mp4")
+        if with_outro != with_chime and with_outro != in_path:
+            shutil.move(with_outro, final_path)
+        else:
+            shutil.copy2(with_chime if with_chime != in_path else in_path, final_path)
+
+        done.append(fmt_name)
+        bulk_status[ws_id][vid] = {
+            "state": "processing", "stage": "outro",
+            "progress": len(done) / len(FORMATS),
+            "done_formats": done,
+        }
+
+    bulk_status[ws_id][vid] = {
+        "state": "done", "stage": "outro",
+        "progress": 1.0, "done_formats": done,
+    }
+
+
+@app.post("/bulk/{ws_id}/stage/{video_id}/{stage}")
+async def bulk_run_stage(ws_id: str, video_id: str, stage: str) -> dict:
+    """Run a single stage for a video. Stages: adapt, logos, outro."""
+    if stage not in ("adapt", "logos", "outro"):
+        raise HTTPException(status_code=400, detail="Invalid stage")
+    data = _load_bulk_ws(ws_id)
+    vid_info = data["videos"].get(video_id)
+    if not vid_info:
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    # Check prerequisite stage is approved
+    if stage == "logos" and not _is_approved(ws_id, video_id, "adapt"):
+        raise HTTPException(status_code=400, detail="Approve adapt stage first")
+    if stage == "outro" and not _is_approved(ws_id, video_id, "logos"):
+        raise HTTPException(status_code=400, detail="Approve logos stage first")
+
+    key = (ws_id, video_id)
+    # Cancel any prior task for this video before starting a new one
+    prior = bulk_tasks.get(key)
+    if prior and not prior.done():
+        processor_mod.cancel_key(key)
+        prior.cancel()
+    processor_mod.clear_cancel(key)
+
+    bulk_status.setdefault(ws_id, {})[video_id] = {
+        "state": "queued", "stage": stage, "progress": 0, "done_formats": [],
+    }
+
+    async def _runner():
+        # Manual play: NO semaphore — user explicitly triggered, run immediately
+        try:
+            if stage == "adapt":
+                await _stage_adapt(ws_id, video_id, vid_info["path"], data)
+            elif stage == "logos":
+                await _stage_logos(ws_id, video_id, data)
+            elif stage == "outro":
+                await _stage_outro(ws_id, video_id, data)
+        except asyncio.CancelledError:
+            processor_mod.cancel_key(key)
+            bulk_status[ws_id][video_id] = {
+                "state": "cancelled", "stage": stage, "progress": 0,
+                "done_formats": [], "error": "Paused",
+            }
+            raise
+        except Exception as exc:
+            if processor_mod.is_cancelled(key):
+                bulk_status[ws_id][video_id] = {
+                    "state": "cancelled", "stage": stage, "progress": 0,
+                    "done_formats": [], "error": "Paused",
+                }
+            else:
+                logger.exception("Stage %s failed: %s", stage, video_id)
+                bulk_status[ws_id][video_id] = {
+                    "state": "error", "stage": stage, "progress": 0,
+                    "done_formats": [], "error": str(exc),
+                }
+        finally:
+            processor_mod.clear_cancel(key)
+            bulk_tasks.pop(key, None)
+
+    task = asyncio.create_task(_runner())
+    bulk_tasks[key] = task
+    return {"message": f"Stage {stage} started"}
+
+
+@app.post("/bulk/{ws_id}/cancel/{video_id}")
+async def bulk_cancel_stage(ws_id: str, video_id: str) -> dict:
+    """Cancel a running stage for a video. Kills ffmpeg + cancels the task."""
+    key = (ws_id, video_id)
+    n_killed = processor_mod.cancel_key(key)
+    task = bulk_tasks.get(key)
+    if task and not task.done():
+        task.cancel()
+    cur = bulk_status.get(ws_id, {}).get(video_id, {})
+    bulk_status.setdefault(ws_id, {})[video_id] = {
+        **cur,
+        "state": "cancelled",
+        "progress": 0,
+        "error": "Cancelled by user",
+    }
+    return {"message": "Cancelled", "killed": n_killed}
+
+
+@app.post("/bulk/{ws_id}/play-all")
+async def bulk_play_all(ws_id: str) -> dict:
+    """Queue all idle/error/cancelled videos for adapt through the auto semaphore (5 concurrent)."""
+    data = _load_bulk_ws(ws_id)
+    queued = 0
+    for vid, info in data["videos"].items():
+        key = (ws_id, vid)
+        cur_state = bulk_status.get(ws_id, {}).get(vid, {}).get("state", "uploaded")
+        already_running = cur_state in ("processing", "queued")
+        adapt_done = _stage_outputs(ws_id, vid, "adapt")
+        if already_running or adapt_done:
+            continue
+        await _auto_run_stage(ws_id, vid, "adapt", data)
+        queued += 1
+    return {"queued": queued}
+
+
+@app.post("/bulk/{ws_id}/pause-all")
+async def bulk_pause_all(ws_id: str) -> dict:
+    """Cancel (pause) all currently running/queued videos."""
+    paused = 0
+    for (wid, vid), task in list(bulk_tasks.items()):
+        if wid != ws_id:
+            continue
+        key = (ws_id, vid)
+        n = processor_mod.cancel_key(key)
+        if task and not task.done():
+            task.cancel()
+        cur = bulk_status.get(ws_id, {}).get(vid, {})
+        bulk_status.setdefault(ws_id, {})[vid] = {
+            **cur, "state": "cancelled", "progress": 0, "error": "Paused by user",
+        }
+        paused += 1
+    return {"paused": paused}
+
+
+@app.post("/bulk/{ws_id}/stop/{video_id}")
+async def bulk_stop_video(ws_id: str, video_id: str) -> dict:
+    """Stop a video and fully reset it to uploaded state (fresh start)."""
+    key = (ws_id, video_id)
+    processor_mod.cancel_key(key)
+    task = bulk_tasks.get(key)
+    if task and not task.done():
+        task.cancel()
+    processor_mod.clear_cancel(key)
+    bulk_tasks.pop(key, None)
+    # Reset in-memory status to uploaded
+    bulk_status.setdefault(ws_id, {})[video_id] = {"state": "uploaded"}
+    return {"message": "Stopped and reset"}
+
+
+@app.post("/bulk/{ws_id}/stop-all")
+async def bulk_stop_all(ws_id: str) -> dict:
+    """Stop and reset ALL videos in the workspace (cancel + wipe progress)."""
+    stopped = 0
+    for (wid, vid) in list(bulk_tasks.keys()):
+        if wid != ws_id:
+            continue
+        key = (ws_id, vid)
+        processor_mod.cancel_key(key)
+        task = bulk_tasks.get(key)
+        if task and not task.done():
+            task.cancel()
+        processor_mod.clear_cancel(key)
+        bulk_tasks.pop(key, None)
+        bulk_status.setdefault(ws_id, {})[vid] = {"state": "uploaded"}
+        stopped += 1
+    # Also reset any paused/error videos not in bulk_tasks
+    for vid in list((bulk_status.get(ws_id) or {}).keys()):
+        st = bulk_status[ws_id][vid].get("state", "")
+        if st in ("cancelled", "error", "queued"):
+            bulk_status[ws_id][vid] = {"state": "uploaded"}
+            stopped += 1
+    return {"stopped": stopped}
+
+
+@app.post("/bulk/{ws_id}/restart/{video_id}")
+async def bulk_restart_video(ws_id: str, video_id: str) -> dict:
+    """Stop, reset, and immediately re-queue a video for adapt."""
+    key = (ws_id, video_id)
+    processor_mod.cancel_key(key)
+    task = bulk_tasks.get(key)
+    if task and not task.done():
+        task.cancel()
+    processor_mod.clear_cancel(key)
+    bulk_tasks.pop(key, None)
+    bulk_status.setdefault(ws_id, {})[video_id] = {"state": "uploaded"}
+    # Re-queue immediately
+    data = _load_bulk_ws(ws_id)
+    await _auto_run_stage(ws_id, video_id, "adapt", data)
+    return {"message": "Restarted"}
+
+
+@app.post("/bulk/{ws_id}/restart-all")
+async def bulk_restart_all(ws_id: str) -> dict:
+    """Stop and reset ALL videos, then re-queue all for adapt."""
+    data = _load_bulk_ws(ws_id)
+    # Cancel everything first
+    for (wid, vid) in list(bulk_tasks.keys()):
+        if wid != ws_id:
+            continue
+        key = (ws_id, vid)
+        processor_mod.cancel_key(key)
+        task = bulk_tasks.get(key)
+        if task and not task.done():
+            task.cancel()
+        processor_mod.clear_cancel(key)
+        bulk_tasks.pop(key, None)
+    # Reset all videos
+    for vid in list(data["videos"].keys()):
+        bulk_status.setdefault(ws_id, {})[vid] = {"state": "uploaded"}
+    # Re-queue all
+    restarted = 0
+    for vid in data["videos"]:
+        await _auto_run_stage(ws_id, vid, "adapt", data)
+        restarted += 1
+    return {"restarted": restarted}
+
+
+@app.post("/bulk/{ws_id}/approve/{video_id}/{stage}")
+async def bulk_approve_stage(ws_id: str, video_id: str, stage: str) -> dict:
+    """Mark a stage as approved and auto-start the next stage."""
+    if stage not in ("adapt", "logos", "outro"):
+        raise HTTPException(status_code=400, detail="Invalid stage")
+    out_dir = _bulk_ws_dir(ws_id) / "stages" / video_id / stage
+    if not out_dir.exists() or not any(out_dir.glob("*.mp4")):
+        raise HTTPException(status_code=400, detail="Stage outputs not found")
+
+    _approval_path(ws_id, video_id, stage).write_text("approved")
+    bulk_status.setdefault(ws_id, {}).setdefault(video_id, {})
+    bulk_status[ws_id][video_id]["state"] = "approved"
+
+    # Auto-start next stage
+    next_stage = {"adapt": "logos", "logos": "outro"}.get(stage)
+    if next_stage:
+        await _auto_run_stage(ws_id, video_id, next_stage)
+
+    return {"message": "Approved"}
+
+
+@app.post("/bulk/{ws_id}/save-state/{video_id}")
+async def bulk_save_state(ws_id: str, video_id: str) -> dict:
+    """Save snapshot of current stage state to a named save slot."""
+    import shutil as _shutil
+    from datetime import datetime
+    src = _bulk_ws_dir(ws_id) / "stages" / video_id
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="Nothing to save")
+
+    saves_dir = _bulk_ws_dir(ws_id) / "saves" / video_id
+    saves_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    save_dir = saves_dir / timestamp
+    _shutil.copytree(src, save_dir)
+    return {"saved_at": timestamp, "message": f"State saved as {timestamp}"}
+
+
+@app.get("/bulk/{ws_id}/saves/{video_id}")
+async def bulk_list_saves(ws_id: str, video_id: str) -> dict:
+    saves_dir = _bulk_ws_dir(ws_id) / "saves" / video_id
+    if not saves_dir.exists():
+        return {"saves": []}
+    saves = []
+    for d in sorted(saves_dir.iterdir(), reverse=True):
+        if d.is_dir():
+            stages_present = [s.name for s in d.iterdir() if s.is_dir()]
+            saves.append({"timestamp": d.name, "stages": stages_present})
+    return {"saves": saves}
+
+
+@app.post("/bulk/{ws_id}/restore/{video_id}/{timestamp}")
+async def bulk_restore_save(ws_id: str, video_id: str, timestamp: str) -> dict:
+    import shutil as _shutil
+    src = _bulk_ws_dir(ws_id) / "saves" / video_id / timestamp
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="Save not found")
+
+    dst = _bulk_ws_dir(ws_id) / "stages" / video_id
+    if dst.exists():
+        _shutil.rmtree(dst)
+    _shutil.copytree(src, dst)
+    return {"message": f"Restored {timestamp}"}
+
+
+@app.get("/bulk/{ws_id}/stage-preview/{video_id}/{stage}/{format_name}")
+async def bulk_stage_preview(ws_id: str, video_id: str, stage: str, format_name: str):
+    """Serve preview MP4 for a specific stage + format."""
+    if stage not in ("adapt", "logos", "outro"):
+        raise HTTPException(status_code=400, detail="Invalid stage")
+    if stage == "outro":
+        # outro stage outputs go to outputs/, not stages/
+        path = _bulk_ws_dir(ws_id) / "outputs" / video_id / f"{format_name}.mp4"
+    else:
+        path = _bulk_ws_dir(ws_id) / "stages" / video_id / stage / f"{format_name}.mp4"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Preview not found")
+    return FileResponse(str(path), media_type="video/mp4")
 
 
 @app.get("/bulk/{ws_id}/download/{video_id}/{format_name}")
@@ -1352,6 +1923,7 @@ async def bulk_download_all(ws_id: str):
         "landscape": "1920x1080",
     }
 
+    ws_name = (data.get("name") or "workspace").strip() or "workspace"
     zip_path = _bulk_ws_dir(ws_id) / "all_outputs.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
         for vid, info in data["videos"].items():
@@ -1362,11 +1934,11 @@ async def bulk_download_all(ws_id: str):
             for mp4 in vid_dir.glob("*.mp4"):
                 fmt_name = mp4.stem
                 res = res_label.get(fmt_name, fmt_name)
-                # Path: filename/filename_1920x1080/filename_1920x1080.mp4
-                arcname = f"{stem}/{stem}_{res}/{stem}_{res}.mp4"
+                # Path: {workspace}/{res}/{filename}_{res}.mp4
+                arcname = f"{ws_name}/{res}/{stem}_{res}.mp4"
                 zf.write(mp4, arcname)
 
-    return FileResponse(str(zip_path), media_type="application/zip", filename=f"{data['name']}.zip")
+    return FileResponse(str(zip_path), media_type="application/zip", filename=f"{ws_name}.zip")
 
 
 # ---------------------------------------------------------------------------
