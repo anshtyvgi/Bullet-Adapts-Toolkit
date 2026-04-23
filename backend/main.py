@@ -20,15 +20,17 @@ from models import (
     UploadVideosRequest,
 )
 import processor as processor_mod
-from processor import FORMATS, VideoProcessor, _detect_and_segment, analyze_and_edit
+from processor import FORMATS, HW_ENCODER, VideoProcessor, _detect_and_segment, analyze_and_edit
 
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
 
-BASE_DIR = Path.home() / "BulletAdapt"
+_default_base = "D:/BulletAdaptStorage" if os.path.exists("D:/") else str(Path.home() / "BulletAdapt")
+BASE_DIR = Path(os.environ.get("BULLET_ADAPT_STORAGE", _default_base))
 PROJECTS_DIR = BASE_DIR / "projects"
 PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+logging.getLogger("adapt.api").info("Storage: %s", BASE_DIR)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
 logger = logging.getLogger("adapt.api")
@@ -1091,15 +1093,21 @@ def _save_bulk_ws(ws_id: str, data: dict) -> None:
 async def bulk_create(body: dict) -> dict:
     import uuid
     ws_id = uuid.uuid4().hex[:12]
+    mode = body.get("mode", "media")
     data = {
         "id": ws_id,
         "name": body.get("name", "Bulk Workspace"),
         "created_at": __import__("datetime").datetime.now().isoformat(),
+        "mode": mode,
         "videos": {},
         "bullet_logo": None,
         "show_logo": None,
         "face_track": True,
+        "intros": {"vertical": None, "square": None, "portrait_alt": None, "landscape": None},
+        "posters": {"vertical": None, "square": None, "portrait_alt": None, "landscape": None},
         "outros": {"vertical": None, "square": None, "portrait_alt": None, "landscape": None},
+        "outro_youtube": None,
+        "outro_insta": None,
     }
     _save_bulk_ws(ws_id, data)
     return data
@@ -1217,8 +1225,68 @@ async def bulk_update_settings(ws_id: str, body: dict) -> dict:
     data = _load_bulk_ws(ws_id)
     if "face_track" in body:
         data["face_track"] = bool(body["face_track"])
+    if "mode" in body and body["mode"] in ("media", "social", "platform", "set1_media"):
+        data["mode"] = body["mode"]
+    if "trim_start" in body:
+        data["trim_start"] = bool(body["trim_start"])
+    if "trim_end" in body:
+        data["trim_end"] = bool(body["trim_end"])
+    if "per_video_posters" in body:
+        data["per_video_posters"] = bool(body["per_video_posters"])
     _save_bulk_ws(ws_id, data)
-    return {"face_track": data.get("face_track", True)}
+    return {
+        "face_track": data.get("face_track", True),
+        "mode": data.get("mode", "media"),
+        "trim_start": data.get("trim_start", False),
+        "trim_end": data.get("trim_end", False),
+        "per_video_posters": data.get("per_video_posters", False),
+    }
+
+
+@app.post("/bulk/{ws_id}/video-asset/{video_id}")
+async def bulk_upload_video_asset(ws_id: str, video_id: str, type: str, file: UploadFile) -> dict:
+    """Upload a per-video asset. type: 'poster' | 'show_logo'."""
+    if type not in ("poster", "show_logo"):
+        raise HTTPException(status_code=400, detail="type must be 'poster' or 'show_logo'")
+    data = _load_bulk_ws(ws_id)
+    if video_id not in data.get("videos", {}):
+        raise HTTPException(status_code=404, detail="Video not found")
+    assets_dir = _bulk_ws_dir(ws_id) / "assets"
+    assets_dir.mkdir(exist_ok=True)
+    ext = Path(file.filename or "f").suffix or ".png"
+    dest = assets_dir / f"video_{type}_{video_id}{ext}"
+    with open(dest, "wb") as f:
+        content = await file.read()
+        f.write(content)
+    data["videos"][video_id][type] = str(dest)
+    _save_bulk_ws(ws_id, data)
+    return {"path": str(dest)}
+
+
+@app.delete("/bulk/{ws_id}/video-asset/{video_id}", status_code=204, response_class=Response)
+async def bulk_clear_video_asset(ws_id: str, video_id: str, type: str) -> Response:
+    if type not in ("poster", "show_logo"):
+        raise HTTPException(status_code=400, detail="type must be 'poster' or 'show_logo'")
+    data = _load_bulk_ws(ws_id)
+    if video_id not in data.get("videos", {}):
+        raise HTTPException(status_code=404, detail="Video not found")
+    path_str = data["videos"][video_id].get(type)
+    data["videos"][video_id][type] = None
+    if path_str:
+        try:
+            Path(path_str).unlink(missing_ok=True)
+        except Exception:
+            pass
+    _save_bulk_ws(ws_id, data)
+    return Response(status_code=204)
+
+
+def _get_mode_formats(data: dict) -> dict[str, dict[str, int]]:
+    """Return the FORMATS dict filtered by workspace mode."""
+    mode = data.get("mode", "media")
+    if mode in ("social", "platform"):
+        return {"vertical": FORMATS["vertical"]}
+    return FORMATS
 
 
 async def _auto_run_stage(ws_id: str, video_id: str, stage: str, data: dict | None = None) -> None:
@@ -1319,10 +1387,20 @@ async def bulk_upload_asset(ws_id: str, type: str, file: UploadFile) -> dict:
     name_map = {
         "bullet_logo": f"bullet_logo{ext}",
         "show_logo": f"show_logo{ext}",
+        "intro_vertical": f"intro_vertical{ext}",
+        "intro_square": f"intro_square{ext}",
+        "intro_portrait_alt": f"intro_portrait_alt{ext}",
+        "intro_landscape": f"intro_landscape{ext}",
+        "poster_vertical": f"poster_vertical{ext}",
+        "poster_square": f"poster_square{ext}",
+        "poster_portrait_alt": f"poster_portrait_alt{ext}",
+        "poster_landscape": f"poster_landscape{ext}",
         "outro_vertical": f"outro_vertical{ext}",
         "outro_square": f"outro_square{ext}",
         "outro_portrait_alt": f"outro_portrait_alt{ext}",
         "outro_landscape": f"outro_landscape{ext}",
+        "outro_youtube": f"outro_youtube{ext}",
+        "outro_insta": f"outro_insta{ext}",
     }
     if type not in name_map:
         raise HTTPException(status_code=400, detail=f"Invalid asset type: {type}")
@@ -1337,12 +1415,58 @@ async def bulk_upload_asset(ws_id: str, type: str, file: UploadFile) -> dict:
         data["bullet_logo"] = dest_str
     elif type == "show_logo":
         data["show_logo"] = dest_str
+    elif type.startswith("intro_"):
+        fmt = type.replace("intro_", "")
+        data.setdefault("intros", {})[fmt] = dest_str
+    elif type.startswith("poster_"):
+        fmt = type.replace("poster_", "")
+        data.setdefault("posters", {})[fmt] = dest_str
+    elif type in ("outro_youtube", "outro_insta"):
+        data[type] = dest_str
     elif type.startswith("outro_"):
         fmt = type.replace("outro_", "")
         data["outros"][fmt] = dest_str
 
     _save_bulk_ws(ws_id, data)
     return {"path": dest_str}
+
+
+@app.delete("/bulk/{ws_id}/asset", status_code=204, response_class=Response)
+async def bulk_clear_asset(ws_id: str, type: str) -> Response:
+    """Clear a selected asset so the user can reselect. type: bullet_logo | show_logo | outro_<fmt>"""
+    data = _load_bulk_ws(ws_id)
+    path_str: Optional[str] = None
+    if type == "bullet_logo":
+        path_str = data.get("bullet_logo")
+        data["bullet_logo"] = None
+    elif type == "show_logo":
+        path_str = data.get("show_logo")
+        data["show_logo"] = None
+    elif type.startswith("intro_"):
+        fmt = type.replace("intro_", "")
+        path_str = data.get("intros", {}).get(fmt)
+        data.setdefault("intros", {})[fmt] = None
+    elif type.startswith("poster_"):
+        fmt = type.replace("poster_", "")
+        path_str = data.get("posters", {}).get(fmt)
+        data.setdefault("posters", {})[fmt] = None
+    elif type in ("outro_youtube", "outro_insta"):
+        path_str = data.get(type)
+        data[type] = None
+    elif type.startswith("outro_"):
+        fmt = type.replace("outro_", "")
+        path_str = data.get("outros", {}).get(fmt)
+        data.setdefault("outros", {})[fmt] = None
+    else:
+        raise HTTPException(status_code=400, detail=f"Invalid asset type: {type}")
+
+    if path_str:
+        try:
+            Path(path_str).unlink(missing_ok=True)
+        except Exception:
+            pass
+    _save_bulk_ws(ws_id, data)
+    return Response(status_code=204)
 
 
 @app.post("/bulk/{ws_id}/process-all")
@@ -1441,11 +1565,9 @@ def _stage_outputs(ws_id: str, vid: str, stage: str) -> dict:
 
 
 async def _stage_adapt(ws_id: str, vid: str, video_path: str, data: dict) -> None:
-    """Stage 1: Editor pass → face-tracked crop → logos → saved to stages/adapt/.
+    """Stage 1: Face-tracked crop only. Logos applied in Branding stage.
 
-    Processes each format end-to-end (crop+logos in one pass) so we never
-    hold more than one format's intermediate file at a time.
-    Peak storage: edited_master + one format crop + final output per format.
+    Output: stages/adapt/{format}.mp4 — cropped but no logos.
     """
     out_dir = _stage_dir_bulk(ws_id, vid, "adapt")
     work_base = _bulk_ws_dir(ws_id) / "work" / vid / "adapt"
@@ -1453,30 +1575,43 @@ async def _stage_adapt(ws_id: str, vid: str, video_path: str, data: dict) -> Non
 
     key = (ws_id, vid)
     face_track = data.get("face_track", True)
-    bullet = data.get("bullet_logo")
-    show = data.get("show_logo")
+    mode = data.get("mode", "media")
+    trim_start = data.get("trim_start", False)
+    trim_end = data.get("trim_end", False)
 
-    # ── Editor pass ──────────────────────────────────────────────────────────
-    _set_status(ws_id, vid, "processing", "adapt", 0.01, [], "editing")
-    editor_work = str(work_base / "editor")
-    os.makedirs(editor_work, exist_ok=True)
-    try:
-        edit_path = await _run_executor_keyed(key, analyze_and_edit, video_path, editor_work)
-    except Exception as exc:
-        if processor_mod.is_cancelled(key):
-            raise
-        logger.warning("Editor pass failed (%s), using original", exc)
-        edit_path = video_path
+    edit_path = video_path
 
-    # ── Dimensions + face detection (once, shared across all formats) ────────
+    # Optional: trim first 2s and/or last 4s (all modes)
+    if trim_start or trim_end:
+        try:
+            src_dur = processor_mod._get_duration(video_path)
+            start_off = 2.0 if trim_start else 0.0
+            end_time = src_dur - 4.0 if trim_end else src_dur
+            if end_time > start_off + 0.1:
+                trimmed = str(work_base / "trimmed.mp4")
+                _set_status(ws_id, vid, "processing", "adapt", 0.05, [], "trim")
+                ffcmd = ["ffmpeg", "-y", "-ss", str(start_off), "-to", str(end_time),
+                         "-i", video_path,
+                         "-vf", "fps=25",
+                         "-c:v", HW_ENCODER, "-b:v", "4M", "-pix_fmt", "yuv420p",
+                         "-c:a", "aac", "-b:a", "192k",
+                         "-movflags", "+faststart", trimmed]
+                await _run_executor_keyed(
+                    key, processor_mod._run_ffmpeg, ffcmd, "trim_edges",
+                )
+                edit_path = trimmed
+        except Exception as exc:
+            logger.warning("Trim edges failed (%s), using original", exc)
+
     try:
         edit_w, edit_h = processor_mod._get_video_dimensions(edit_path)
         edit_ar = edit_w / edit_h if edit_h else 1.0
     except Exception:
         edit_ar = None
 
+    active_formats = _get_mode_formats(data)
     needs_crop = {
-        fmt for fmt, dims in FORMATS.items()
+        fmt for fmt, dims in active_formats.items()
         if edit_ar is None or abs((dims["width"] / dims["height"]) - edit_ar) > 0.05
     }
 
@@ -1491,10 +1626,9 @@ async def _stage_adapt(ws_id: str, vid: str, video_path: str, data: dict) -> Non
             logger.warning("Face detection failed (%s), center crop fallback", exc)
             face_track = False
 
-    # ── Per-format: crop → logos → save final, delete intermediate immediately ─
     done: list[str] = []
-    n = len(FORMATS)
-    for fi, (fmt_name, dims) in enumerate(FORMATS.items()):
+    n = len(active_formats)
+    for fi, (fmt_name, dims) in enumerate(active_formats.items()):
         if processor_mod.is_cancelled(key):
             raise RuntimeError("Cancelled")
         w, h = dims["width"], dims["height"]
@@ -1504,14 +1638,14 @@ async def _stage_adapt(ws_id: str, vid: str, video_path: str, data: dict) -> Non
         _set_status(ws_id, vid, "processing", "adapt",
                     0.15 + (fi / n) * 0.85, done, fmt_name)
 
-        # Step 1: crop
+        # Crop only (no logos — that's Branding stage)
         if fmt_name not in needs_crop and edit_ar is not None:
             crop_path = os.path.join(fmt_work, "crop.mp4")
             await _run_executor_keyed(
                 key, processor_mod._run_ffmpeg,
                 ["ffmpeg", "-y", "-i", edit_path,
-                 "-vf", f"scale={w}:{h}",
-                 "-c:v", "h264_videotoolbox", "-b:v", "4M",
+                 "-vf", f"scale={w}:{h},setsar=1,fps=25,format=yuv420p",
+                 "-c:v", HW_ENCODER, "-b:v", "4M", "-pix_fmt", "yuv420p",
                  "-c:a", "aac", "-b:a", "192k", crop_path],
                 f"scale_{fmt_name}",
             )
@@ -1521,25 +1655,11 @@ async def _stage_adapt(ws_id: str, vid: str, video_path: str, data: dict) -> Non
                 "crop.mp4", face_track, cached_segments,
             )
 
-        # Step 2: logos overlay (in-place in fmt_work, then delete crop)
-        logos_path = await _run_executor_keyed(
-            key, processor.overlay_logos,
-            crop_path, bullet, show, w, h, fmt_work, "logos.mp4",
-        )
-        # Delete crop immediately — logos is the keeper
-        if logos_path != crop_path and os.path.exists(crop_path):
-            os.remove(crop_path)
-
-        # Step 3: move logos output to adapt stage dir
         final = str(out_dir / f"{fmt_name}.mp4")
-        shutil.move(logos_path if logos_path != crop_path else crop_path, final)
-
-        # Delete per-format work dir immediately
+        shutil.move(crop_path, final)
         shutil.rmtree(fmt_work, ignore_errors=True)
-
         done.append(fmt_name)
 
-    # Delete editor work dir (edited master no longer needed)
     shutil.rmtree(str(work_base), ignore_errors=True)
 
     bulk_status[ws_id][vid] = {
@@ -1558,11 +1678,16 @@ def _set_status(ws_id: str, vid: str, state: str, stage: str,
 
 
 async def _stage_logos(ws_id: str, vid: str, data: dict) -> None:
-    """Stage 2: logos are now merged into adapt. This is a no-op pass-through."""
-    # Logos are applied during _stage_adapt for efficiency. If called separately
-    # (e.g. redo logos), apply logos to adapt outputs in-place.
+    """Stage 2: overlay logos on adapt outputs."""
+    mode = data.get("mode", "media")
+    per_video = data.get("per_video_posters", False)
     bullet = data.get("bullet_logo")
     show = data.get("show_logo")
+    # Platform + per-video posters: override show logo with video's own if set
+    if mode == "platform" and per_video:
+        video_show = data.get("videos", {}).get(vid, {}).get("show_logo")
+        if video_show:
+            show = video_show
     has_bullet = bullet and os.path.isfile(bullet)
     has_show = show and os.path.isfile(show)
 
@@ -1573,7 +1698,8 @@ async def _stage_logos(ws_id: str, vid: str, data: dict) -> None:
     key = (ws_id, vid)
     done = []
 
-    for fi, (fmt_name, dims) in enumerate(FORMATS.items()):
+    active_formats = _get_mode_formats(data)
+    for fi, (fmt_name, dims) in enumerate(active_formats.items()):
         if processor_mod.is_cancelled(key):
             raise RuntimeError("Cancelled")
         w, h = dims["width"], dims["height"]
@@ -1596,7 +1722,7 @@ async def _stage_logos(ws_id: str, vid: str, data: dict) -> None:
         done.append(fmt_name)
         bulk_status[ws_id][vid] = {
             "state": "processing", "stage": "logos",
-            "progress": len(done) / len(FORMATS), "done_formats": done,
+            "progress": len(done) / len(active_formats), "done_formats": done,
         }
 
     shutil.rmtree(str(work_base), ignore_errors=True)
@@ -1607,12 +1733,18 @@ async def _stage_logos(ws_id: str, vid: str, data: dict) -> None:
 
 
 async def _stage_outro(ws_id: str, vid: str, data: dict) -> None:
-    """Stage 3: Chime + outro → final. Reads from adapt (logos merged in)."""
+    """Stage 3: Intro (optional) + Poster (optional) + chime + outro → final."""
+    mode = data.get("mode", "media")
+    intros = data.get("intros", {})
+    posters = data.get("posters", {})
     outros = data.get("outros", {})
-    # Read from adapt outputs (logos already baked in during adapt stage)
+    per_video = data.get("per_video_posters", False)
+    # For Platform + per-video posters: override workspace poster with this video's poster
+    video_poster = data.get("videos", {}).get(vid, {}).get("poster")
+    if mode == "platform" and per_video and video_poster:
+        posters = {**posters, "vertical": video_poster}
     adapt_dir = _bulk_ws_dir(ws_id) / "stages" / vid / "adapt"
     logos_dir = _bulk_ws_dir(ws_id) / "stages" / vid / "logos"
-    # Prefer logos dir if it exists (separate logos redo), otherwise adapt
     in_dir = logos_dir if logos_dir.exists() and any(logos_dir.glob("*.mp4")) else adapt_dir
     final_dir = _bulk_ws_dir(ws_id) / "outputs" / vid
     final_dir.mkdir(parents=True, exist_ok=True)
@@ -1620,34 +1752,97 @@ async def _stage_outro(ws_id: str, vid: str, data: dict) -> None:
     work_base.mkdir(parents=True, exist_ok=True)
 
     key = (ws_id, vid)
-    done = []
-    for fi, (fmt_name, dims) in enumerate(FORMATS.items()):
-        if processor_mod.is_cancelled(key):
-            raise RuntimeError("Cancelled")
-        in_path = str(in_dir / f"{fmt_name}.mp4")
+    active_formats = _get_mode_formats(data)
+
+    if mode == "social":
+        # Social: 9:16 only, but produce 2 outputs (YouTube + Insta) with different outros
+        variants = []
+        if data.get("outro_youtube"):
+            variants.append(("youtube", data["outro_youtube"]))
+        if data.get("outro_insta"):
+            variants.append(("insta", data["outro_insta"]))
+        if not variants:
+            variants = [("youtube", None)]
+
+        in_path = str(in_dir / "vertical.mp4")
         if not os.path.exists(in_path):
-            raise RuntimeError(f"Input missing for {fmt_name} — run adapt first")
-        fmt_work = str(work_base / fmt_name)
-        os.makedirs(fmt_work, exist_ok=True)
+            raise RuntimeError("Vertical adapt output missing — run adapt first")
 
-        with_chime = await _run_executor_keyed(key, processor.add_chime, in_path, fmt_work)
-        outro_path = outros.get(fmt_name)
-        with_outro = await _run_executor_keyed(
-            key, processor.append_outro, with_chime, outro_path, fmt_work,
-        )
-        final_path = str(final_dir / f"{fmt_name}.mp4")
-        if with_outro != with_chime and with_outro != in_path:
-            shutil.move(with_outro, final_path)
-        else:
-            shutil.copy2(with_chime if with_chime != in_path else in_path, final_path)
+        done = []
+        total = len(variants)
+        for vi, (variant_name, outro_path) in enumerate(variants):
+            if processor_mod.is_cancelled(key):
+                raise RuntimeError("Cancelled")
+            fmt_work = str(work_base / variant_name)
+            os.makedirs(fmt_work, exist_ok=True)
 
-        # Delete fmt work dir immediately
-        shutil.rmtree(fmt_work, ignore_errors=True)
-        done.append(fmt_name)
-        bulk_status[ws_id][vid] = {
-            "state": "processing", "stage": "outro",
-            "progress": len(done) / len(FORMATS), "done_formats": done,
-        }
+            intro_path = intros.get("vertical")
+            current = await _run_executor_keyed(
+                key, processor.prepend_intro, in_path, intro_path, fmt_work,
+            )
+            poster_path = posters.get("vertical")
+            # Mask last 2s of main with poster (video only; audio continues)
+            current = await _run_executor_keyed(
+                key, processor.replace_last_with_poster, current, poster_path, fmt_work,
+            )
+            current = await _run_executor_keyed(key, processor.add_chime, current, fmt_work)
+            current = await _run_executor_keyed(
+                key, processor.append_outro, current, outro_path, fmt_work,
+            )
+            final_path = str(final_dir / f"{variant_name}.mp4")
+            if current != in_path:
+                shutil.move(current, final_path)
+            else:
+                shutil.copy2(in_path, final_path)
+            shutil.rmtree(fmt_work, ignore_errors=True)
+            done.append(variant_name)
+            bulk_status[ws_id][vid] = {
+                "state": "processing", "stage": "outro",
+                "progress": len(done) / total, "done_formats": done,
+            }
+    else:
+        # Media / Platform / Set 1 Media: standard per-format processing
+        done = []
+        total = len(active_formats)
+        for fi, (fmt_name, dims) in enumerate(active_formats.items()):
+            if processor_mod.is_cancelled(key):
+                raise RuntimeError("Cancelled")
+            in_path = str(in_dir / f"{fmt_name}.mp4")
+            if not os.path.exists(in_path):
+                raise RuntimeError(f"Input missing for {fmt_name} — run adapt first")
+            fmt_work = str(work_base / fmt_name)
+            os.makedirs(fmt_work, exist_ok=True)
+
+            intro_path = intros.get(fmt_name)
+            current = await _run_executor_keyed(
+                key, processor.prepend_intro, in_path, intro_path, fmt_work,
+            )
+            poster_path = posters.get(fmt_name)
+            if mode in ("set1_media", "platform"):
+                # Mask last 2s of main video with poster (video only; audio continues)
+                current = await _run_executor_keyed(
+                    key, processor.replace_last_with_poster, current, poster_path, fmt_work,
+                )
+            else:
+                current = await _run_executor_keyed(
+                    key, processor.insert_poster, current, poster_path, fmt_work,
+                )
+            current = await _run_executor_keyed(key, processor.add_chime, current, fmt_work)
+            outro_path = outros.get(fmt_name)
+            current = await _run_executor_keyed(
+                key, processor.append_outro, current, outro_path, fmt_work,
+            )
+            final_path = str(final_dir / f"{fmt_name}.mp4")
+            if current != in_path:
+                shutil.move(current, final_path)
+            else:
+                shutil.copy2(in_path, final_path)
+            shutil.rmtree(fmt_work, ignore_errors=True)
+            done.append(fmt_name)
+            bulk_status[ws_id][vid] = {
+                "state": "processing", "stage": "outro",
+                "progress": len(done) / total, "done_formats": done,
+            }
 
     # Clean up all stage dirs — only outputs/ remains
     shutil.rmtree(str(work_base), ignore_errors=True)
@@ -1987,6 +2182,34 @@ async def bulk_approve_stage(ws_id: str, video_id: str, stage: str) -> dict:
     return {"message": "Approved"}
 
 
+@app.post("/bulk/{ws_id}/approve-all")
+async def bulk_approve_all(ws_id: str) -> dict:
+    """Approve every stage that has outputs but isn't yet approved across all videos."""
+    data = _load_bulk_ws(ws_id)
+    approved_count = 0
+    for vid in data.get("videos", {}):
+        for stage in ("adapt", "logos", "outro"):
+            # Skip if already approved
+            if _is_approved(ws_id, vid, stage):
+                continue
+            # Check stage outputs exist
+            if stage == "outro":
+                out_dir = _bulk_ws_dir(ws_id) / "outputs" / vid
+            else:
+                out_dir = _bulk_ws_dir(ws_id) / "stages" / vid / stage
+            if not out_dir.exists() or not any(out_dir.glob("*.mp4")):
+                continue
+            _approval_path(ws_id, vid, stage).write_text("approved")
+            bulk_status.setdefault(ws_id, {}).setdefault(vid, {})
+            bulk_status[ws_id][vid]["state"] = "approved"
+            approved_count += 1
+            # Auto-start next stage
+            next_stage = {"adapt": "logos", "logos": "outro"}.get(stage)
+            if next_stage:
+                await _auto_run_stage(ws_id, vid, next_stage)
+    return {"approved": approved_count}
+
+
 @app.post("/bulk/{ws_id}/save-state/{video_id}")
 async def bulk_save_state(ws_id: str, video_id: str) -> dict:
     """Save snapshot of current stage state to a named save slot."""
@@ -2058,14 +2281,15 @@ async def bulk_download(ws_id: str, video_id: str, format_name: str):
 
 @app.get("/bulk/{ws_id}/download-all")
 async def bulk_download_all(ws_id: str):
-    """Zip all output videos with structure: filename/filename_WxH/filename_WxH.mp4"""
+    """Stream a zip of all output videos. Starts sending immediately — no pre-build."""
     import zipfile
+    from starlette.responses import StreamingResponse
+
     data = _load_bulk_ws(ws_id)
     outputs_dir = _bulk_ws_dir(ws_id) / "outputs"
     if not outputs_dir.exists():
         raise HTTPException(status_code=404, detail="No outputs yet")
 
-    # Format name → resolution label
     res_label = {
         "vertical": "1080x1920",
         "square": "1080x1080",
@@ -2073,22 +2297,81 @@ async def bulk_download_all(ws_id: str):
         "landscape": "1920x1080",
     }
 
+    mode = data.get("mode", "media")
     ws_name = (data.get("name") or "workspace").strip() or "workspace"
-    zip_path = _bulk_ws_dir(ws_id) / "all_outputs.zip"
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as zf:
-        for vid, info in data["videos"].items():
-            vid_dir = outputs_dir / vid
-            if not vid_dir.exists():
-                continue
-            stem = info["filename"].rsplit(".", 1)[0]
-            for mp4 in vid_dir.glob("*.mp4"):
-                fmt_name = mp4.stem
-                res = res_label.get(fmt_name, fmt_name)
-                # Path: {workspace}/{res}/{filename}_{res}.mp4
-                arcname = f"{ws_name}/{res}/{stem}_{res}.mp4"
-                zf.write(mp4, arcname)
 
-    return FileResponse(str(zip_path), media_type="application/zip", filename=f"{ws_name}.zip")
+    entries: list[tuple[Path, str]] = []
+    for vid, info in data["videos"].items():
+        vid_dir = outputs_dir / vid
+        if not vid_dir.exists():
+            continue
+        stem = info["filename"].rsplit(".", 1)[0]
+        for mp4 in sorted(vid_dir.glob("*.mp4")):
+            fmt_name = mp4.stem
+            if mode == "social":
+                suffix = "Youtube" if fmt_name == "youtube" else "Insta" if fmt_name == "insta" else fmt_name
+                arcname = f"{ws_name}/{stem}_{suffix}.mp4"
+            elif mode == "platform":
+                arcname = f"{ws_name}/{stem}_Platform Trailer.mp4"
+            elif mode == "set1_media":
+                # Flat: all resolutions in a single workspace folder
+                res = res_label.get(fmt_name, fmt_name)
+                arcname = f"{ws_name}/{stem}_{res}.mp4"
+            else:
+                res = res_label.get(fmt_name, fmt_name)
+                arcname = f"{ws_name}/{res}/{stem}_{res}.mp4"
+            entries.append((mp4, arcname))
+
+    if not entries:
+        raise HTTPException(status_code=404, detail="No outputs yet")
+
+    class _StreamBuf:
+        """File-like that zipfile writes into; we drain bytes after each write."""
+        def __init__(self) -> None:
+            self.buf = bytearray()
+            self.pos = 0
+        def write(self, b: bytes) -> int:
+            self.buf.extend(b)
+            self.pos += len(b)
+            return len(b)
+        def tell(self) -> int:
+            return self.pos
+        def flush(self) -> None:
+            pass
+        def drain(self) -> bytes:
+            out = bytes(self.buf)
+            self.buf.clear()
+            return out
+
+    def _stream():
+        sb = _StreamBuf()
+        zf = zipfile.ZipFile(sb, "w", zipfile.ZIP_STORED, allowZip64=True)
+        try:
+            for fpath, arcname in entries:
+                zinfo = zipfile.ZipInfo(arcname)
+                zinfo.compress_type = zipfile.ZIP_STORED
+                zinfo.file_size = fpath.stat().st_size
+                with zf.open(zinfo, "w", force_zip64=True) as zw, open(fpath, "rb") as fin:
+                    while True:
+                        chunk = fin.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        zw.write(chunk)
+                        out = sb.drain()
+                        if out:
+                            yield out
+                out = sb.drain()
+                if out:
+                    yield out
+        finally:
+            zf.close()
+        tail = sb.drain()
+        if tail:
+            yield tail
+
+    safe_name = ws_name.replace('"', "")
+    headers = {"Content-Disposition": f'attachment; filename="{safe_name}.zip"'}
+    return StreamingResponse(_stream(), media_type="application/zip", headers=headers)
 
 
 # ---------------------------------------------------------------------------

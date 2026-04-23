@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import platform
 import shutil
 import struct
 import subprocess
@@ -21,6 +22,28 @@ from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger("adapt.processor")
+
+
+def _detect_hw_encoder() -> str:
+    """Pick the best available H.264 encoder for this platform."""
+    if platform.system() == "Darwin":
+        return HW_ENCODER
+    for enc in ("h264_nvenc", "h264_amf", "h264_qsv"):
+        try:
+            r = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-f", "lavfi", "-i", "nullsrc",
+                 "-c:v", enc, "-frames:v", "1", "-f", "null", "-"],
+                capture_output=True, timeout=10,
+            )
+            if r.returncode == 0:
+                return enc
+        except Exception:
+            continue
+    return "libx264"
+
+
+HW_ENCODER = _detect_hw_encoder()
+logger.info("Selected H.264 encoder: %s", HW_ENCODER)
 
 # --- Cancellation support ---
 # Threads can register a "cancel key" (e.g. (ws_id, vid)). Any ffmpeg subprocess
@@ -183,7 +206,10 @@ def _get_duration(video_path: str) -> float:
     return 0.0
 
 
-def _get_fps(video_path: str) -> float:
+OUTPUT_FPS = 25.0
+
+
+def _get_source_fps(video_path: str) -> float:
     info = _probe_video(video_path)
     for s in info.get("streams", []):
         if s.get("codec_type") == "video":
@@ -195,11 +221,23 @@ def _get_fps(video_path: str) -> float:
     return 30.0
 
 
+def _get_fps(video_path: str) -> float:
+    """All output is rendered at OUTPUT_FPS (25). Use _get_source_fps for source timing."""
+    return OUTPUT_FPS
+
+
 def _escape_ass_path(path: str) -> str:
     path = path.replace("\\", "\\\\\\\\")
     path = path.replace(":", "\\:")
     path = path.replace("'", "'\\''")
     return path
+
+
+def _escape_filter_path(path: str) -> str:
+    """Escape a file path for use inside FFmpeg filter args (sendcmd, etc.).
+    Uses forward slashes (FFmpeg accepts these on Windows) and escapes ':'.
+    """
+    return path.replace("\\", "/").replace(":", "\\:")
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +262,7 @@ def _detect_face_positions(video_path: str, skip_frames: int = 30) -> list[dict]
     from concurrent.futures import ThreadPoolExecutor
 
     src_w, src_h = _get_video_dimensions(video_path)
-    fps = _get_fps(video_path)
+    fps = _get_source_fps(video_path)  # source fps for frame→time math
 
     import mediapipe as mp_lib
 
@@ -632,7 +670,7 @@ def _detect_and_segment(video_path: str) -> tuple[list[dict], float]:
 
     Returns (segments, fps) — cached result to reuse across all 4 formats.
     """
-    fps = _get_fps(video_path)
+    fps = _get_source_fps(video_path)  # source fps for sendcmd timing
     positions = _detect_face_positions(video_path, skip_frames=30)
     positions = _smooth_positions(positions, window=5)
     segments = _segment_positions(positions,
@@ -706,7 +744,7 @@ def _face_track_crop(
             logger.info("Landscape: no segments, fallback crop_y=%d", crop_y0)
             _run_ffmpeg([
                 "ffmpeg", "-y", "-i", video_path,
-                "-vf", f"scale={zoom_w}:{zoom_h},crop={z_crop_w}:{z_crop_h}:0:{crop_y0}",
+                "-vf", f"scale={zoom_w}:{zoom_h},crop={z_crop_w}:{z_crop_h}:0:{crop_y0},setsar=1,fps={OUTPUT_FPS}",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
                 "-c:a", "aac", "-b:a", "192k",
                 output_path,
@@ -734,13 +772,13 @@ def _face_track_crop(
         with open(script_path, "w") as f:
             f.write("\n".join(lines))
 
-        escaped = _escape_ass_path(script_path)
+        escaped = _escape_filter_path(script_path)
         _run_ffmpeg([
             "ffmpeg", "-y", "-i", video_path,
             "-filter_complex",
             f"scale={zoom_w}:{zoom_h},"
             f"sendcmd=f={escaped},"
-            f"crop=w={z_crop_w}:h={z_crop_h}:x=0:y={seg_ys[0]}:exact=1",
+            f"crop=w={z_crop_w}:h={z_crop_h}:x=0:y={seg_ys[0]}:exact=1,setsar=1,fps={OUTPUT_FPS}",
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
             "-c:a", "aac", "-b:a", "192k",
             output_path,
@@ -756,7 +794,7 @@ def _face_track_crop(
             f.write(script)
 
         x0, y0 = _compute_crop_xy(segments[0], src_w, src_h, crop_w, crop_h, target_ar)
-        escaped_script = _escape_ass_path(script_path)
+        escaped_script = _escape_filter_path(script_path)
 
         _run_ffmpeg([
             "ffmpeg", "-y",
@@ -764,7 +802,7 @@ def _face_track_crop(
             "-filter_complex",
             f"sendcmd=f={escaped_script},"
             f"crop=w={crop_w}:h={crop_h}:x={x0}:y={y0}:exact=1,"
-            f"scale={target_width}:{target_height}",
+            f"scale={target_width}:{target_height},setsar=1,fps={OUTPUT_FPS}",
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
             "-c:a", "aac", "-b:a", "192k",
             output_path,
@@ -1006,10 +1044,10 @@ class VideoProcessor:
             if ch % 2: ch -= 1
             cx = (src_w - cw) // 2
             cy = 0
-            vf = f"crop={cw}:{ch}:{cx}:{cy},scale={target_width}:{target_height}"
+            vf = f"crop={cw}:{ch}:{cx}:{cy},scale={target_width}:{target_height},setsar=1"
         elif abs(src_ar - target_ar) < 0.05:
             # Same aspect — just scale
-            vf = f"scale={target_width}:{target_height}"
+            vf = f"scale={target_width}:{target_height},setsar=1"
         else:
             # Source is narrower (e.g. portrait → landscape) → ZOOM first
             # Crop from top portion — faces are in top half, not center
@@ -1020,12 +1058,12 @@ class VideoProcessor:
             cy = int(zoom_h * 0.15)
             cy = max(0, min(zoom_h - target_height, cy))
             vf = (f"scale={zoom_w}:{zoom_h},"
-                  f"crop={target_width}:{target_height}:0:{cy}")
+                  f"crop={target_width}:{target_height}:0:{cy},setsar=1")
 
         _run_ffmpeg([
             "ffmpeg", "-y", "-i", video_path,
-            "-vf", vf,
-            "-c:v", "h264_videotoolbox", "-b:v", "4M",
+            "-vf", f"{vf},fps={OUTPUT_FPS},format=yuv420p",
+            "-c:v", HW_ENCODER, "-b:v", "4M", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k",
             out,
         ], desc="center_crop")
@@ -1040,7 +1078,7 @@ class VideoProcessor:
         _run_ffmpeg([
             "ffmpeg", "-y", "-i", video_path,
             "-vf", f"ass={escaped}",
-            "-c:v", "h264_videotoolbox", "-b:v", "4M",
+            "-c:v", HW_ENCODER, "-b:v", "4M",
             "-c:a", "copy", out,
         ], desc="burn_subtitles")
         return out
@@ -1109,7 +1147,7 @@ class VideoProcessor:
             _run_ffmpeg([
                 "ffmpeg", "-y", "-i", video_path,
                 "-vf", f"ass={escaped}",
-                "-c:v", "h264_videotoolbox", "-b:v", "4M",
+                "-c:v", HW_ENCODER, "-b:v", "4M",
                 "-c:a", "copy", out,
             ], desc="burn_subs_only")
             return out
@@ -1119,7 +1157,7 @@ class VideoProcessor:
             "ffmpeg", "-y", *inputs,
             "-filter_complex", ";".join(vf_parts),
             "-map", stream, "-map", "0:a?",
-            "-c:v", "h264_videotoolbox", "-b:v", "4M",
+            "-c:v", HW_ENCODER, "-b:v", "4M",
             "-c:a", "copy", out,
         ], desc="burn_subs_and_logos")
         return out
@@ -1156,13 +1194,16 @@ class VideoProcessor:
         fade_start = 3.0
         fade_dur = 0.8
 
+        # Pad each logo to exactly max_h tall (content vertically centered within)
+        # but keep natural width. This forces both logos onto the same horizontal line.
+        pad_h = f"pad=iw:{max_h}:0:(oh-ih)/2:color=black@0"
+
         if has_bullet:
-            # -loop 1 at input level: loops the still image. shortest=1 on overlay
-            # ensures output ends with the video, not the infinite logo stream.
             inputs += ["-loop", "1", "-i", bullet_logo]
             filter_parts.append(
                 f"[{idx}:v]scale=w={max_w}:h={max_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
-                f"format=rgba,fade=in:st={fade_start}:d={fade_dur}:alpha=1[bl];"
+                f"format=rgba,{pad_h},"
+                f"fade=in:st={fade_start}:d={fade_dur}:alpha=1[bl];"
                 f"{stream}[bl]overlay={margin}:{margin}:enable='gte(t,{fade_start})':shortest=1[v{idx}]")
             stream = f"[v{idx}]"
             idx += 1
@@ -1171,7 +1212,8 @@ class VideoProcessor:
             inputs += ["-loop", "1", "-i", show_logo]
             filter_parts.append(
                 f"[{idx}:v]scale=w={max_w}:h={max_h}:force_original_aspect_ratio=decrease:flags=lanczos,"
-                f"format=rgba,fade=in:st={fade_start}:d={fade_dur}:alpha=1[sl];"
+                f"format=rgba,{pad_h},"
+                f"fade=in:st={fade_start}:d={fade_dur}:alpha=1[sl];"
                 f"{stream}[sl]overlay=W-w-{margin}:{margin}:enable='gte(t,{fade_start})':shortest=1[v{idx}]")
             stream = f"[v{idx}]"
             idx += 1
@@ -1181,7 +1223,7 @@ class VideoProcessor:
             "ffmpeg", "-y", *inputs,
             "-filter_complex", ";".join(filter_parts),
             "-map", stream, "-map", "0:a?",
-            "-c:v", "h264_videotoolbox", "-b:v", "4M",
+            "-c:v", HW_ENCODER, "-b:v", "4M",
             "-c:a", "copy", out,
         ], desc="overlay_logos")
         return out
@@ -1231,7 +1273,7 @@ class VideoProcessor:
             _run_ffmpeg(["ffmpeg", "-y", "-i", outro_path,
                          "-vf", outro_vf, "-af", "aresample=48000,asetpts=PTS-STARTPTS",
                          "-r", str(fps),
-                         "-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p",
+                         "-c:v", HW_ENCODER, "-b:v", "4M", "-pix_fmt", "yuv420p",
                          "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                          "-movflags", "+faststart", output_path], desc="pre_norm_outro")
         else:
@@ -1239,7 +1281,7 @@ class VideoProcessor:
                          "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
                          "-map", "0:v", "-map", "1:a",
                          "-vf", outro_vf, "-r", str(fps),
-                         "-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p",
+                         "-c:v", HW_ENCODER, "-b:v", "4M", "-pix_fmt", "yuv420p",
                          "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                          "-shortest", "-movflags", "+faststart", output_path], desc="pre_norm_outro_silent")
         return output_path
@@ -1247,65 +1289,180 @@ class VideoProcessor:
     @staticmethod
     def append_outro(video_path: str, outro_path: Optional[str], work_dir: str,
                      pre_normalized: bool = False) -> str:
-        """Concat outro. If pre_normalized=True, skip outro re-encode."""
+        """Seamlessly append outro using filter_complex concat — no gaps."""
         if not outro_path or not os.path.isfile(outro_path):
             return video_path
         w, h = _get_video_dimensions(video_path)
         fps = _get_fps(video_path)
-        main_vf = f"fps={fps},setpts=PTS-STARTPTS"
-        audio_filters = "aresample=48000,asetpts=PTS-STARTPTS"
 
-        # Prep main — normalize + guarantee audio
-        main_f = os.path.join(work_dir, "main_f.mp4")
-        if VideoProcessor._has_audio_stream(video_path):
-            _run_ffmpeg(["ffmpeg", "-y", "-i", video_path,
-                         "-vf", main_vf, "-af", audio_filters,
-                         "-r", str(fps),
-                         "-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p",
-                         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                         "-movflags", "+faststart", main_f], desc="prep_main")
-        else:
-            _run_ffmpeg(["ffmpeg", "-y", "-i", video_path,
-                         "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
-                         "-map", "0:v", "-map", "1:a",
-                         "-vf", main_vf, "-r", str(fps),
-                         "-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p",
-                         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                         "-shortest", "-movflags", "+faststart", main_f], desc="prep_main_silent")
+        scale_vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                    f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps={fps},setsar=1")
+        has_main_audio = VideoProcessor._has_audio_stream(video_path)
+        has_outro_audio = VideoProcessor._has_audio_stream(outro_path)
 
-        # Outro: use as-is if pre-normalized, otherwise re-encode
-        if pre_normalized:
-            outro_f = outro_path
-        else:
-            outro_vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,"
-                        f"fps={fps},setpts=PTS-STARTPTS")
-            outro_f = os.path.join(work_dir, "outro_f.mp4")
-            if VideoProcessor._has_audio_stream(outro_path):
-                _run_ffmpeg(["ffmpeg", "-y", "-i", outro_path,
-                             "-vf", outro_vf, "-af", audio_filters,
-                             "-r", str(fps),
-                             "-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p",
-                             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                             "-movflags", "+faststart", outro_f], desc="prep_outro")
-            else:
-                _run_ffmpeg(["ffmpeg", "-y", "-i", outro_path,
-                             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
-                             "-map", "0:v", "-map", "1:a",
-                             "-vf", outro_vf, "-r", str(fps),
-                             "-c:v", "h264_videotoolbox", "-b:v", "4M", "-pix_fmt", "yuv420p",
-                             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                             "-shortest", "-movflags", "+faststart", outro_f], desc="prep_outro_silent")
+        inputs = ["ffmpeg", "-y", "-i", video_path, "-i", outro_path]
+        if not has_main_audio:
+            inputs += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+        if not has_outro_audio:
+            inputs += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
 
-        # Use concat demuxer — more robust than filter_complex for joining normalized files
-        concat_list = os.path.join(work_dir, "concat.txt")
-        with open(concat_list, "w") as f:
-            f.write(f"file '{main_f}'\n")
-            f.write(f"file '{outro_f}'\n")
+        ma = "0:a" if has_main_audio else "2:a"
+        oa = "1:a" if has_outro_audio else ("3:a" if not has_main_audio else "2:a")
+        # Main: just setsar+fps. Outro: fit into target.
+        main_filter = f"setsar=1,fps={fps}"
+        outro_filter = (f"setsar=1,scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps={fps}")
+        fc = (f"[0:v]{main_filter}[mv];"
+              f"[1:v]{outro_filter}[ov];"
+              f"[{ma}]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[ma];"
+              f"[{oa}]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[oa];"
+              f"[mv][ma][ov][oa]concat=n=2:v=1:a=1[v][a]")
 
         out = os.path.join(work_dir, "with_outro.mp4")
-        _run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_list,
-                     "-c", "copy", "-movflags", "+faststart", out], desc="concat_outro")
+        _run_ffmpeg(inputs + [
+            "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
+            "-c:v", HW_ENCODER, "-b:v", "4M", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-movflags", "+faststart", out,
+        ], desc="append_outro")
+        return out
+
+    @staticmethod
+    def prepend_intro(video_path: str, intro_path: Optional[str], work_dir: str,
+                      intro_duration: float = 3.0, fade_dur: float = 0.5) -> str:
+        """Trim intro to N sec, fade out into main video over fade_dur seconds (xfade)."""
+        if not intro_path or not os.path.isfile(intro_path):
+            return video_path
+        w, h = _get_video_dimensions(video_path)
+        fps = _get_fps(video_path)
+
+        offset = max(0.0, intro_duration - fade_dur)
+        has_intro_audio = VideoProcessor._has_audio_stream(intro_path)
+        has_main_audio = VideoProcessor._has_audio_stream(video_path)
+
+        inputs = [
+            "ffmpeg", "-y",
+            "-t", str(intro_duration), "-i", intro_path,
+            "-i", video_path,
+        ]
+        if not has_intro_audio:
+            inputs += ["-f", "lavfi", "-t", str(intro_duration), "-i", "anullsrc=r=48000:cl=stereo"]
+        if not has_main_audio:
+            inputs += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+
+        ia = "0:a" if has_intro_audio else "2:a"
+        ma = "1:a" if has_main_audio else ("3:a" if not has_intro_audio else "2:a")
+
+        intro_filter = (f"setsar=1,scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps={fps}")
+        main_filter = f"setsar=1,fps={fps}"
+        fc = (
+            f"[0:v]{intro_filter}[iv];"
+            f"[1:v]{main_filter}[mv];"
+            f"[iv][mv]xfade=transition=fade:duration={fade_dur}:offset={offset}[v];"
+            f"[{ia}]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[ia];"
+            f"[{ma}]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[ma];"
+            f"[ia][ma]acrossfade=d={fade_dur}[a]"
+        )
+
+        out = os.path.join(work_dir, "with_intro.mp4")
+        _run_ffmpeg(inputs + [
+            "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
+            "-c:v", HW_ENCODER, "-b:v", "4M", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-movflags", "+faststart", out,
+        ], desc="prepend_intro")
+        return out
+
+    @staticmethod
+    def insert_poster(video_path: str, poster_path: Optional[str], work_dir: str,
+                      duration: float = 2.0, fade_dur: float = 0.5) -> str:
+        """Main fades out into poster (xfade), poster stays for {duration}s total."""
+        if not poster_path or not os.path.isfile(poster_path):
+            return video_path
+        w, h = _get_video_dimensions(video_path)
+        fps = _get_fps(video_path)
+        has_audio = VideoProcessor._has_audio_stream(video_path)
+        main_dur = _get_duration(video_path)
+        offset = max(0.0, main_dur - fade_dur)
+
+        inputs = [
+            "ffmpeg", "-y",
+            "-i", video_path,
+            "-loop", "1", "-t", str(duration), "-i", poster_path,
+            "-f", "lavfi", "-t", str(duration), "-i", "anullsrc=r=48000:cl=stereo",
+        ]
+        if not has_audio:
+            inputs += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+
+        main_audio = "0:a" if has_audio else "3:a"
+        main_filter = f"setsar=1,fps={fps}"
+        poster_filter = (f"setsar=1,scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                         f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps={fps}")
+        fc = (
+            f"[0:v]{main_filter}[mv];"
+            f"[1:v]{poster_filter}[pv];"
+            f"[mv][pv]xfade=transition=fade:duration={fade_dur}:offset={offset}[v];"
+            f"[{main_audio}]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[ma];"
+            f"[2:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[pa];"
+            f"[ma][pa]acrossfade=d={fade_dur}[a]"
+        )
+
+        out = os.path.join(work_dir, "with_poster.mp4")
+        _run_ffmpeg(inputs + [
+            "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
+            "-c:v", HW_ENCODER, "-b:v", "4M", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-movflags", "+faststart", out,
+        ], desc="insert_poster")
+        return out
+
+    @staticmethod
+    def replace_last_with_poster(video_path: str, poster_path: Optional[str], work_dir: str,
+                                 duration: float = 2.0, fade_dur: float = 0.5) -> str:
+        """Mask the last {duration}s of main video with a poster (video-only).
+        Main video AUDIO plays unchanged for the full duration. Only the video layer
+        is replaced by the poster during the last {duration} seconds.
+        """
+        if not poster_path or not os.path.isfile(poster_path):
+            return video_path
+        w, h = _get_video_dimensions(video_path)
+        fps = _get_fps(video_path)
+        has_audio = VideoProcessor._has_audio_stream(video_path)
+        main_dur = _get_duration(video_path)
+        offset = max(0.0, main_dur - duration)  # xfade starts here
+
+        inputs = [
+            "ffmpeg", "-y",
+            "-i", video_path,  # full main (video + audio)
+            "-loop", "1", "-t", str(duration), "-i", poster_path,
+        ]
+        if not has_audio:
+            inputs += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+
+        main_filter = f"setsar=1,fps={fps}"
+        poster_filter = (f"setsar=1,scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                         f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps={fps}")
+
+        # Video: main plays until (main_dur - duration + fade_dur), crossfade into poster
+        # Audio: pass main's audio through UNCHANGED for the full main_dur
+        fc_v = (
+            f"[0:v]{main_filter}[mv];"
+            f"[1:v]{poster_filter}[pv];"
+            f"[mv][pv]xfade=transition=fade:duration={fade_dur}:offset={offset}[v]"
+        )
+        if has_audio:
+            fc = fc_v + f";[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a]"
+        else:
+            fc = fc_v + f";[2:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a]"
+
+        out = os.path.join(work_dir, "with_poster.mp4")
+        _run_ffmpeg(inputs + [
+            "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
+            "-c:v", HW_ENCODER, "-b:v", "4M", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-movflags", "+faststart", out,
+        ], desc="replace_last_with_poster")
         return out
 
     # --- Full render (legacy) ---
@@ -1513,7 +1670,7 @@ def _filter_concat(video_path: str, clips: list[dict], work_dir: str) -> str:
         "ffmpeg", "-y", "-i", video_path,
         "-filter_complex", full_filter,
         "-map", "[outv]", "-map", "[outa]",
-        "-c:v", "h264_videotoolbox", "-b:v", "10M",
+        "-c:v", HW_ENCODER, "-b:v", "10M",
         "-c:a", "aac", "-b:a", "192k",
         out_path,
     ], desc="filter_concat")
