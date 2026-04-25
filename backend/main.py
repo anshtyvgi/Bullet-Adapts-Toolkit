@@ -1225,7 +1225,7 @@ async def bulk_update_settings(ws_id: str, body: dict) -> dict:
     data = _load_bulk_ws(ws_id)
     if "face_track" in body:
         data["face_track"] = bool(body["face_track"])
-    if "mode" in body and body["mode"] in ("media", "social", "platform", "set1_media"):
+    if "mode" in body and body["mode"] in ("media", "social", "platform", "set1_media", "merge"):
         data["mode"] = body["mode"]
     if "trim_start" in body:
         data["trim_start"] = bool(body["trim_start"])
@@ -1233,6 +1233,10 @@ async def bulk_update_settings(ws_id: str, body: dict) -> dict:
         data["trim_end"] = bool(body["trim_end"])
     if "per_video_posters" in body:
         data["per_video_posters"] = bool(body["per_video_posters"])
+    if "per_batch_posters" in body:
+        data["per_batch_posters"] = bool(body["per_batch_posters"])
+    if "apply_logos" in body:
+        data["apply_logos"] = bool(body["apply_logos"])
     _save_bulk_ws(ws_id, data)
     return {
         "face_track": data.get("face_track", True),
@@ -1240,14 +1244,51 @@ async def bulk_update_settings(ws_id: str, body: dict) -> dict:
         "trim_start": data.get("trim_start", False),
         "trim_end": data.get("trim_end", False),
         "per_video_posters": data.get("per_video_posters", False),
+        "per_batch_posters": data.get("per_batch_posters", False),
+        "apply_logos": data.get("apply_logos", True),
+    }
+
+
+_VALID_FMTS = {"vertical", "square", "portrait_alt", "landscape"}
+
+
+def _parse_video_asset_type(type: str) -> tuple[str, str | None]:
+    """Return (kind, fmt). kind in {'poster','show_logo','outro_youtube','outro_insta','poster_fmt','outro_fmt'}."""
+    if type in ("poster", "show_logo", "outro_youtube", "outro_insta"):
+        return (type, None)
+    for prefix, kind in (("poster_", "poster_fmt"), ("outro_", "outro_fmt")):
+        if type.startswith(prefix):
+            fmt = type[len(prefix):]
+            if fmt in _VALID_FMTS:
+                return (kind, fmt)
+    raise HTTPException(status_code=400, detail=f"Invalid type: {type}")
+
+
+@app.post("/bulk/{ws_id}/video-trim/{video_id}")
+async def bulk_set_video_trim(ws_id: str, video_id: str, body: dict) -> dict:
+    """Set per-video trim overrides. Values: true, false, or null (inherit)."""
+    data = _load_bulk_ws(ws_id)
+    if video_id not in data.get("videos", {}):
+        raise HTTPException(status_code=404, detail="Video not found")
+    v = data["videos"][video_id]
+    for key in ("trim_start", "trim_end"):
+        if key in body:
+            val = body[key]
+            v[key] = bool(val) if val is not None else None
+    _save_bulk_ws(ws_id, data)
+    return {
+        "trim_start": v.get("trim_start"),
+        "trim_end": v.get("trim_end"),
     }
 
 
 @app.post("/bulk/{ws_id}/video-asset/{video_id}")
 async def bulk_upload_video_asset(ws_id: str, video_id: str, type: str, file: UploadFile) -> dict:
-    """Upload a per-video asset. type: 'poster' | 'show_logo'."""
-    if type not in ("poster", "show_logo"):
-        raise HTTPException(status_code=400, detail="type must be 'poster' or 'show_logo'")
+    """Upload a per-video asset. type:
+       'poster' (single, platform) | 'show_logo'
+       'poster_<fmt>' | 'outro_<fmt>' (per format, set1_media/media)
+    """
+    kind, fmt = _parse_video_asset_type(type)
     data = _load_bulk_ws(ws_id)
     if video_id not in data.get("videos", {}):
         raise HTTPException(status_code=404, detail="Video not found")
@@ -1258,20 +1299,88 @@ async def bulk_upload_video_asset(ws_id: str, video_id: str, type: str, file: Up
     with open(dest, "wb") as f:
         content = await file.read()
         f.write(content)
-    data["videos"][video_id][type] = str(dest)
+    v = data["videos"][video_id]
+    if kind in ("poster", "show_logo", "outro_youtube", "outro_insta"):
+        v[kind] = str(dest)
+    else:
+        dict_key = "posters" if kind == "poster_fmt" else "outros"
+        v.setdefault(dict_key, {})[fmt] = str(dest)
     _save_bulk_ws(ws_id, data)
     return {"path": str(dest)}
 
 
 @app.delete("/bulk/{ws_id}/video-asset/{video_id}", status_code=204, response_class=Response)
 async def bulk_clear_video_asset(ws_id: str, video_id: str, type: str) -> Response:
-    if type not in ("poster", "show_logo"):
-        raise HTTPException(status_code=400, detail="type must be 'poster' or 'show_logo'")
+    kind, fmt = _parse_video_asset_type(type)
     data = _load_bulk_ws(ws_id)
     if video_id not in data.get("videos", {}):
         raise HTTPException(status_code=404, detail="Video not found")
-    path_str = data["videos"][video_id].get(type)
-    data["videos"][video_id][type] = None
+    v = data["videos"][video_id]
+    if kind in ("poster", "show_logo", "outro_youtube", "outro_insta"):
+        path_str = v.get(kind)
+        v[kind] = None
+    else:
+        dict_key = "posters" if kind == "poster_fmt" else "outros"
+        path_str = v.get(dict_key, {}).get(fmt)
+        v.setdefault(dict_key, {})[fmt] = None
+    if path_str:
+        try:
+            Path(path_str).unlink(missing_ok=True)
+        except Exception:
+            pass
+    _save_bulk_ws(ws_id, data)
+    return Response(status_code=204)
+
+
+BATCH_SIZE = 3
+
+
+def _get_batch(data: dict, batch_idx: int) -> dict:
+    """Get/create the batch entry at `batch_idx`. Stored as sparse list."""
+    batches = data.setdefault("batches", [])
+    while len(batches) <= batch_idx:
+        batches.append({"poster": None, "posters": {}, "outros": {},
+                        "outro_youtube": None, "outro_insta": None})
+    return batches[batch_idx]
+
+
+@app.post("/bulk/{ws_id}/batch-asset/{batch_idx}")
+async def bulk_upload_batch_asset(ws_id: str, batch_idx: int, type: str, file: UploadFile) -> dict:
+    """Upload a per-batch asset. Same `type` vocabulary as video-asset."""
+    kind, fmt = _parse_video_asset_type(type)
+    data = _load_bulk_ws(ws_id)
+    assets_dir = _bulk_ws_dir(ws_id) / "assets"
+    assets_dir.mkdir(exist_ok=True)
+    ext = Path(file.filename or "f").suffix or ".png"
+    dest = assets_dir / f"batch_{batch_idx}_{type}{ext}"
+    with open(dest, "wb") as f:
+        content = await file.read()
+        f.write(content)
+    b = _get_batch(data, batch_idx)
+    if kind in ("poster", "show_logo", "outro_youtube", "outro_insta"):
+        b[kind] = str(dest)
+    else:
+        dict_key = "posters" if kind == "poster_fmt" else "outros"
+        b.setdefault(dict_key, {})[fmt] = str(dest)
+    _save_bulk_ws(ws_id, data)
+    return {"path": str(dest)}
+
+
+@app.delete("/bulk/{ws_id}/batch-asset/{batch_idx}", status_code=204, response_class=Response)
+async def bulk_clear_batch_asset(ws_id: str, batch_idx: int, type: str) -> Response:
+    kind, fmt = _parse_video_asset_type(type)
+    data = _load_bulk_ws(ws_id)
+    batches = data.get("batches", [])
+    if batch_idx >= len(batches):
+        return Response(status_code=204)
+    b = batches[batch_idx]
+    if kind in ("poster", "show_logo", "outro_youtube", "outro_insta"):
+        path_str = b.get(kind)
+        b[kind] = None
+    else:
+        dict_key = "posters" if kind == "poster_fmt" else "outros"
+        path_str = b.get(dict_key, {}).get(fmt)
+        b.setdefault(dict_key, {})[fmt] = None
     if path_str:
         try:
             Path(path_str).unlink(missing_ok=True)
@@ -1576,8 +1685,12 @@ async def _stage_adapt(ws_id: str, vid: str, video_path: str, data: dict) -> Non
     key = (ws_id, vid)
     face_track = data.get("face_track", True)
     mode = data.get("mode", "media")
-    trim_start = data.get("trim_start", False)
-    trim_end = data.get("trim_end", False)
+    # Per-video override: None means inherit workspace setting
+    vinfo = data.get("videos", {}).get(vid, {})
+    v_ts = vinfo.get("trim_start")
+    v_te = vinfo.get("trim_end")
+    trim_start = v_ts if v_ts is not None else data.get("trim_start", False)
+    trim_end = v_te if v_te is not None else data.get("trim_end", False)
 
     edit_path = video_path
 
@@ -1681,10 +1794,22 @@ async def _stage_logos(ws_id: str, vid: str, data: dict) -> None:
     """Stage 2: overlay logos on adapt outputs."""
     mode = data.get("mode", "media")
     per_video = data.get("per_video_posters", False)
-    bullet = data.get("bullet_logo")
-    show = data.get("show_logo")
-    # Platform + per-video posters: override show logo with video's own if set
-    if mode == "platform" and per_video:
+    per_batch = data.get("per_batch_posters", False)
+    apply_logos = data.get("apply_logos", True)
+    bullet = None if not apply_logos else data.get("bullet_logo")
+    show = None if not apply_logos else data.get("show_logo")
+    # Per-batch override (lower priority than per-video)
+    if per_batch and mode in ("platform", "set1_media", "media"):
+        video_ids = list(data.get("videos", {}).keys())
+        if vid in video_ids:
+            bi = video_ids.index(vid) // BATCH_SIZE
+            bs = data.get("batches", [])
+            if bi < len(bs):
+                bshow = bs[bi].get("show_logo")
+                if bshow:
+                    show = bshow
+    # Per-video override (highest priority)
+    if per_video and mode in ("platform", "set1_media", "media"):
         video_show = data.get("videos", {}).get(vid, {}).get("show_logo")
         if video_show:
             show = video_show
@@ -1739,10 +1864,33 @@ async def _stage_outro(ws_id: str, vid: str, data: dict) -> None:
     posters = data.get("posters", {})
     outros = data.get("outros", {})
     per_video = data.get("per_video_posters", False)
-    # For Platform + per-video posters: override workspace poster with this video's poster
-    video_poster = data.get("videos", {}).get(vid, {}).get("poster")
-    if mode == "platform" and per_video and video_poster:
-        posters = {**posters, "vertical": video_poster}
+    per_batch = data.get("per_batch_posters", False)
+    vinfo = data.get("videos", {}).get(vid, {})
+
+    # Determine batch index (video's position in insertion order // BATCH_SIZE)
+    video_ids = list(data.get("videos", {}).keys())
+    batch_idx = video_ids.index(vid) // BATCH_SIZE if vid in video_ids else 0
+    batches = data.get("batches", [])
+    binfo = batches[batch_idx] if batch_idx < len(batches) else {}
+
+    # Apply batch overrides first (lower priority than per-video)
+    if per_batch:
+        if mode in ("platform", "social") and binfo.get("poster"):
+            posters = {**posters, "vertical": binfo["poster"]}
+        if mode in ("set1_media", "media"):
+            bp = binfo.get("posters", {}) or {}
+            bo = binfo.get("outros", {}) or {}
+            posters = {**posters, **{k: v for k, v in bp.items() if v}}
+            outros = {**outros, **{k: v for k, v in bo.items() if v}}
+
+    # Apply per-video overrides (highest priority)
+    if mode == "platform" and per_video and vinfo.get("poster"):
+        posters = {**posters, "vertical": vinfo["poster"]}
+    if mode in ("set1_media", "media") and per_video:
+        vp = vinfo.get("posters", {}) or {}
+        vo = vinfo.get("outros", {}) or {}
+        posters = {**posters, **{k: v for k, v in vp.items() if v}}
+        outros = {**outros, **{k: v for k, v in vo.items() if v}}
     adapt_dir = _bulk_ws_dir(ws_id) / "stages" / vid / "adapt"
     logos_dir = _bulk_ws_dir(ws_id) / "stages" / vid / "logos"
     in_dir = logos_dir if logos_dir.exists() and any(logos_dir.glob("*.mp4")) else adapt_dir
@@ -1755,18 +1903,33 @@ async def _stage_outro(ws_id: str, vid: str, data: dict) -> None:
     active_formats = _get_mode_formats(data)
 
     if mode == "social":
-        # Social: 9:16 only, but produce 2 outputs (YouTube + Insta) with different outros
+        # Priority: per-video > per-batch > workspace
+        v_yt = vinfo.get("outro_youtube") if per_video else None
+        v_insta = vinfo.get("outro_insta") if per_video else None
+        v_poster = vinfo.get("poster") if per_video else None
+
+        b_yt = binfo.get("outro_youtube") if per_batch else None
+        b_insta = binfo.get("outro_insta") if per_batch else None
+        b_poster = binfo.get("poster") if per_batch else None
+
+        yt_outro = v_yt or b_yt or data.get("outro_youtube")
+        insta_outro = v_insta or b_insta or data.get("outro_insta")
+        if b_poster and not v_poster:
+            v_poster = b_poster
+
         variants = []
-        if data.get("outro_youtube"):
-            variants.append(("youtube", data["outro_youtube"]))
-        if data.get("outro_insta"):
-            variants.append(("insta", data["outro_insta"]))
+        if yt_outro:
+            variants.append(("youtube", yt_outro))
+        if insta_outro:
+            variants.append(("insta", insta_outro))
         if not variants:
             variants = [("youtube", None)]
 
         in_path = str(in_dir / "vertical.mp4")
         if not os.path.exists(in_path):
             raise RuntimeError("Vertical adapt output missing — run adapt first")
+
+        poster_social = v_poster or posters.get("vertical")
 
         done = []
         total = len(variants)
@@ -1780,10 +1943,8 @@ async def _stage_outro(ws_id: str, vid: str, data: dict) -> None:
             current = await _run_executor_keyed(
                 key, processor.prepend_intro, in_path, intro_path, fmt_work,
             )
-            poster_path = posters.get("vertical")
-            # Mask last 2s of main with poster (video only; audio continues)
             current = await _run_executor_keyed(
-                key, processor.replace_last_with_poster, current, poster_path, fmt_work,
+                key, processor.replace_last_with_poster, current, poster_social, fmt_work,
             )
             current = await _run_executor_keyed(key, processor.add_chime, current, fmt_work)
             current = await _run_executor_keyed(
@@ -2184,26 +2345,38 @@ async def bulk_approve_stage(ws_id: str, video_id: str, stage: str) -> dict:
 
 @app.post("/bulk/{ws_id}/approve-all")
 async def bulk_approve_all(ws_id: str) -> dict:
-    """Approve every stage that has outputs but isn't yet approved across all videos."""
+    """Approve every stage that has ALL expected outputs ready across all videos."""
     data = _load_bulk_ws(ws_id)
+    mode = data.get("mode", "media")
+    active_formats = list(_get_mode_formats(data).keys())
+    # Social produces 2 outputs (youtube/insta), not the standard format list
+    if mode == "social":
+        expected_outro = {"youtube", "insta"}
+    else:
+        expected_outro = set(active_formats)
+    expected_adapt_logos = set(active_formats)
+
     approved_count = 0
     for vid in data.get("videos", {}):
         for stage in ("adapt", "logos", "outro"):
-            # Skip if already approved
             if _is_approved(ws_id, vid, stage):
                 continue
-            # Check stage outputs exist
             if stage == "outro":
                 out_dir = _bulk_ws_dir(ws_id) / "outputs" / vid
+                expected = expected_outro
             else:
                 out_dir = _bulk_ws_dir(ws_id) / "stages" / vid / stage
-            if not out_dir.exists() or not any(out_dir.glob("*.mp4")):
+                expected = expected_adapt_logos
+            if not out_dir.exists():
+                continue
+            # All expected formats must be present before approving
+            present = {f.stem for f in out_dir.glob("*.mp4")}
+            if not expected.issubset(present):
                 continue
             _approval_path(ws_id, vid, stage).write_text("approved")
             bulk_status.setdefault(ws_id, {}).setdefault(vid, {})
             bulk_status[ws_id][vid]["state"] = "approved"
             approved_count += 1
-            # Auto-start next stage
             next_stage = {"adapt": "logos", "logos": "outro"}.get(stage)
             if next_stage:
                 await _auto_run_stage(ws_id, vid, next_stage)
@@ -2279,6 +2452,60 @@ async def bulk_download(ws_id: str, video_id: str, format_name: str):
     return FileResponse(str(path), media_type="video/mp4", filename=f"{vname}_{format_name}.mp4")
 
 
+@app.post("/bulk/{ws_id}/merge")
+async def bulk_merge(ws_id: str) -> dict:
+    """Concatenate all per-video outputs into a single merged file per format.
+    Only valid for Merge mode workspaces.
+    """
+    data = _load_bulk_ws(ws_id)
+    if data.get("mode") != "merge":
+        raise HTTPException(status_code=400, detail="Workspace must be in Merge mode")
+
+    outputs_dir = _bulk_ws_dir(ws_id) / "outputs"
+    if not outputs_dir.exists():
+        raise HTTPException(status_code=404, detail="No outputs yet — finish processing first")
+
+    merged_dir = outputs_dir / "_merged"
+    merged_dir.mkdir(parents=True, exist_ok=True)
+
+    active_formats = list(_get_mode_formats(data).keys())
+    video_order = list(data.get("videos", {}).keys())
+
+    merged_count = 0
+    for fmt in active_formats:
+        files: list[Path] = []
+        for vid in video_order:
+            f = outputs_dir / vid / f"{fmt}.mp4"
+            if f.exists():
+                files.append(f)
+        if not files:
+            continue
+
+        # Build concat demuxer file list. All outputs share codec/dims/fps so -c copy works.
+        concat_list = merged_dir / f"_concat_{fmt}.txt"
+        with open(concat_list, "w") as cf:
+            for fp in files:
+                p = str(fp).replace("\\", "/").replace("'", "'\\''")
+                cf.write(f"file '{p}'\n")
+
+        out_path = merged_dir / f"merged_{fmt}.mp4"
+        # Run in executor — non-blocking
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(
+            None, processor_mod._run_ffmpeg,
+            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list),
+             "-c", "copy", "-movflags", "+faststart", str(out_path)],
+            f"merge_{fmt}",
+        )
+        try:
+            concat_list.unlink()
+        except Exception:
+            pass
+        merged_count += 1
+
+    return {"merged_formats": merged_count, "videos_merged": len(video_order)}
+
+
 @app.get("/bulk/{ws_id}/download-all")
 async def bulk_download_all(ws_id: str):
     """Stream a zip of all output videos. Starts sending immediately — no pre-build."""
@@ -2298,7 +2525,10 @@ async def bulk_download_all(ws_id: str):
     }
 
     mode = data.get("mode", "media")
+    per_batch = data.get("per_batch_posters", False)
     ws_name = (data.get("name") or "workspace").strip() or "workspace"
+
+    video_ids_in_order = list(data.get("videos", {}).keys())
 
     entries: list[tuple[Path, str]] = []
     for vid, info in data["videos"].items():
@@ -2306,21 +2536,35 @@ async def bulk_download_all(ws_id: str):
         if not vid_dir.exists():
             continue
         stem = info["filename"].rsplit(".", 1)[0]
+        # Per-batch grouping applies to Set 1 Media, Social, and Platform
+        batch_prefix = ""
+        if mode in ("set1_media", "social", "platform") and per_batch and vid in video_ids_in_order:
+            bi = video_ids_in_order.index(vid) // BATCH_SIZE
+            batch_prefix = f"Batch {bi + 1}/"
         for mp4 in sorted(vid_dir.glob("*.mp4")):
             fmt_name = mp4.stem
             if mode == "social":
                 suffix = "Youtube" if fmt_name == "youtube" else "Insta" if fmt_name == "insta" else fmt_name
-                arcname = f"{ws_name}/{stem}_{suffix}.mp4"
+                arcname = f"{ws_name}/{batch_prefix}{stem}_{suffix}.mp4"
             elif mode == "platform":
-                arcname = f"{ws_name}/{stem}_Platform Trailer.mp4"
+                arcname = f"{ws_name}/{batch_prefix}{stem}_Platform Trailer.mp4"
             elif mode == "set1_media":
-                # Flat: all resolutions in a single workspace folder
                 res = res_label.get(fmt_name, fmt_name)
-                arcname = f"{ws_name}/{stem}_{res}.mp4"
+                arcname = f"{ws_name}/{batch_prefix}{stem}/{res}.mp4"
             else:
                 res = res_label.get(fmt_name, fmt_name)
                 arcname = f"{ws_name}/{res}/{stem}_{res}.mp4"
             entries.append((mp4, arcname))
+
+    # Merge mode: include merged files (if any) in a top-level "Merged/" folder
+    if mode == "merge":
+        merged_dir = outputs_dir / "_merged"
+        if merged_dir.exists():
+            for mp4 in sorted(merged_dir.glob("merged_*.mp4")):
+                fmt_name = mp4.stem.replace("merged_", "")
+                res = res_label.get(fmt_name, fmt_name)
+                arcname = f"{ws_name}/Merged/{ws_name}_{res}.mp4"
+                entries.append((mp4, arcname))
 
     if not entries:
         raise HTTPException(status_code=404, detail="No outputs yet")

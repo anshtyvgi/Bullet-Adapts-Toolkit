@@ -34,6 +34,12 @@ interface Video {
   stage?: string;
   poster?: string | null;
   show_logo?: string | null;
+  outro_youtube?: string | null;
+  outro_insta?: string | null;
+  posters?: Record<string, string | null>;
+  outros?: Record<string, string | null>;
+  trim_start?: boolean | null;
+  trim_end?: boolean | null;
   stages?: {
     adapt: StageInfo;
     logos: StageInfo;
@@ -48,7 +54,7 @@ interface BulkWs {
   videos: Record<string, Video>;
   bullet_logo: string | null;
   show_logo: string | null;
-  mode: "media" | "social" | "platform" | "set1_media";
+  mode: "media" | "social" | "platform" | "set1_media" | "merge";
   intros: Record<string, string | null>;
   posters: Record<string, string | null>;
   outros: Record<string, string | null>;
@@ -58,6 +64,15 @@ interface BulkWs {
   trim_start?: boolean;
   trim_end?: boolean;
   per_video_posters?: boolean;
+  per_batch_posters?: boolean;
+  apply_logos?: boolean;
+  batches?: Array<{
+    poster?: string | null;
+    outro_youtube?: string | null;
+    outro_insta?: string | null;
+    posters?: Record<string, string | null>;
+    outros?: Record<string, string | null>;
+  }>;
 }
 
 // ---- List View ----
@@ -69,7 +84,7 @@ function WorkspaceList() {
   const [workspaces, setWorkspaces] = useState<BulkWs[]>([]);
   const [loading, setLoading] = useState(true);
   const [newName, setNewName] = useState("");
-  const [newMode, setNewMode] = useState<"media" | "social" | "platform" | "set1_media">("media");
+  const [newMode, setNewMode] = useState<"media" | "social" | "platform" | "set1_media" | "merge">("media");
 
   useEffect(() => {
     fetch(`${API}/bulk`).then((r) => r.json()).then(setWorkspaces).finally(() => setLoading(false));
@@ -115,6 +130,7 @@ function WorkspaceList() {
           <option value="set1_media">Set 1 Media</option>
           <option value="social">Social</option>
           <option value="platform">Platform</option>
+          <option value="merge">Merge</option>
         </select>
         <button className="btn btn-primary" onClick={handleCreate} disabled={!newName.trim()}>
           <Plus size={16} /> New Workspace
@@ -366,6 +382,26 @@ function WorkspaceDetail() {
     loadWs();
   };
 
+  const [merging, setMerging] = useState(false);
+  const handleMerge = async () => {
+    if (!wsId) return;
+    if (!confirm("Merge all video outputs into a single file per format?")) return;
+    setMerging(true);
+    try {
+      const res = await fetch(`${API}/bulk/${wsId}/merge`, { method: "POST" });
+      if (!res.ok) {
+        const err = await res.text();
+        alert(`Merge failed: ${err}`);
+      } else {
+        const data = await res.json();
+        alert(`Merged ${data.videos_merged} videos into ${data.merged_formats} format files. Use Download ZIP to grab them.`);
+      }
+    } finally {
+      setMerging(false);
+      loadWs();
+    }
+  };
+
   const handleSaveState = async (vid: string) => {
     if (!wsId) return;
     const res = await fetch(`${API}/bulk/${wsId}/save-state/${vid}`, { method: "POST" });
@@ -427,11 +463,70 @@ function WorkspaceDetail() {
     loadWs();
   };
 
+  const handleTogglePerBatchPosters = async () => {
+    if (!wsId || !ws) return;
+    const newVal = !(ws.per_batch_posters ?? false);
+    await fetch(`${API}/bulk/${wsId}/settings`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ per_batch_posters: newVal }),
+    });
+    loadWs();
+  };
+
+  const handleToggleApplyLogos = async () => {
+    if (!wsId || !ws) return;
+    const newVal = !(ws.apply_logos ?? true);
+    await fetch(`${API}/bulk/${wsId}/settings`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ apply_logos: newVal }),
+    });
+    loadWs();
+  };
+
+  const pendingBatchAsset = useRef<{ batch: number; type: string } | null>(null);
+  const batchAssetInputRef = useRef<HTMLInputElement>(null);
+  const handleBatchAssetSelect = (batch: number, type: string) => {
+    pendingBatchAsset.current = { batch, type };
+    if (batchAssetInputRef.current) {
+      batchAssetInputRef.current.accept = (type.startsWith("outro") || type === "outro_youtube" || type === "outro_insta") ? "video/*" : "image/*";
+      batchAssetInputRef.current.click();
+    }
+  };
+  const handleBatchAssetUpload = async (file: File) => {
+    const p = pendingBatchAsset.current;
+    if (!wsId || !p) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    await fetch(`${API}/bulk/${wsId}/batch-asset/${p.batch}?type=${p.type}`, { method: "POST", body: fd });
+    pendingBatchAsset.current = null;
+    loadWs();
+  };
+  const handleBatchAssetClear = async (batch: number, type: string) => {
+    if (!wsId) return;
+    await fetch(`${API}/bulk/${wsId}/batch-asset/${batch}?type=${type}`, { method: "DELETE" });
+    loadWs();
+  };
+
+  const handleSetVideoTrim = async (vid: string, key: "trim_start" | "trim_end", value: "inherit" | "on" | "off") => {
+    if (!wsId) return;
+    const next = value === "inherit" ? null : value === "on";
+    await fetch(`${API}/bulk/${wsId}/video-trim/${vid}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ [key]: next }),
+    });
+    // Auto-rerun Adapt so the new trim setting takes effect immediately
+    await fetch(`${API}/bulk/${wsId}/redo-stage/${vid}/adapt`, { method: "POST" });
+    loadWs();
+  };
+
   const videoPosterInputRef = useRef<HTMLInputElement>(null);
-  const pendingVideoAsset = useRef<{ vid: string; type: "poster" | "show_logo" } | null>(null);
-  const handleVideoAssetSelect = (vid: string, type: "poster" | "show_logo") => {
+  const pendingVideoAsset = useRef<{ vid: string; type: string } | null>(null);
+  const handleVideoAssetSelect = (vid: string, type: string) => {
     pendingVideoAsset.current = { vid, type };
-    videoPosterInputRef.current?.click();
+    if (videoPosterInputRef.current) {
+      videoPosterInputRef.current.accept = type.startsWith("outro_") ? "video/*" : "image/*";
+      videoPosterInputRef.current.click();
+    }
   };
   const handleVideoAssetUpload = async (file: File) => {
     const pending = pendingVideoAsset.current;
@@ -444,7 +539,7 @@ function WorkspaceDetail() {
     pendingVideoAsset.current = null;
     loadWs();
   };
-  const handleVideoAssetClear = async (vid: string, type: "poster" | "show_logo") => {
+  const handleVideoAssetClear = async (vid: string, type: string) => {
     if (!wsId) return;
     await fetch(`${API}/bulk/${wsId}/video-asset/${vid}?type=${type}`, { method: "DELETE" });
     loadWs();
@@ -476,6 +571,8 @@ function WorkspaceDetail() {
         onChange={(e) => { if (e.target.files?.[0]) handleAssetUpload(e.target.files[0]); e.target.value = ""; }} />
       <input ref={videoPosterInputRef} type="file" accept="image/*" style={{ display: "none" }}
         onChange={(e) => { if (e.target.files?.[0]) handleVideoAssetUpload(e.target.files[0]); e.target.value = ""; }} />
+      <input ref={batchAssetInputRef} type="file" style={{ display: "none" }}
+        onChange={(e) => { if (e.target.files?.[0]) handleBatchAssetUpload(e.target.files[0]); e.target.value = ""; }} />
 
       <header className="page-header">
         <button className="btn btn-ghost" onClick={() => navigate(basePath)}><ArrowLeft size={18} /> Workspaces</button>
@@ -499,6 +596,11 @@ function WorkspaceDetail() {
           <button className="btn btn-primary btn-sm" onClick={handleApproveAll} title="Approve every stage with outputs across all videos">
             <ThumbsUp size={14} /> Approve All
           </button>
+          {mode === "merge" && (
+            <button className="btn btn-primary btn-sm" onClick={handleMerge} disabled={merging || !anyDone} title="Concatenate all video outputs into one file per format">
+              {merging ? <Loader2 size={14} className="spin" /> : <Package size={14} />} {merging ? "Merging…" : "Merge Videos"}
+            </button>
+          )}
           <button className="btn btn-ghost btn-sm" onClick={handleStopAll} title="Stop all and reset state">
             <Square size={14} /> Stop All
           </button>
@@ -685,6 +787,121 @@ function WorkspaceDetail() {
             )}
           </div>
 
+          {(mode === "set1_media" || mode === "social" || mode === "platform") && (ws.per_batch_posters ?? false) && videos.length > 0 && (
+            <div className="bulk-asset-group">
+              <h4>Per-batch assets <span className="text-muted" style={{ fontSize: 11, fontWeight: 400 }}>(every 3 videos)</span></h4>
+              {Array.from({ length: Math.ceil(videos.length / 3) }).map((_, bi) => {
+                const b = ws.batches?.[bi] || {};
+                const start = bi * 3 + 1;
+                const end = Math.min((bi + 1) * 3, videos.length);
+                return (
+                  <div key={bi} style={{ marginTop: 10, padding: "8px 10px", background: "rgba(99,102,241,0.06)", borderRadius: 6 }}>
+                    <div className="text-muted text-sm" style={{ fontSize: 11, marginBottom: 6, fontWeight: 600 }}>
+                      Batch {bi + 1} — videos {start}{start !== end ? `–${end}` : ""}
+                    </div>
+                    {mode === "platform" && (
+                      <div className="bulk-asset-row" style={{ marginTop: 4 }}>
+                        <span className="asset-label" style={{ fontSize: 12 }}>Poster (9:16)</span>
+                        {b.poster ? (
+                          <span className="asset-file">
+                            <Image size={12} />
+                            <span className="asset-name">{fileName(b.poster)}</span>
+                            <button className="btn-icon-inline" onClick={() => handleBatchAssetClear(bi, "poster")} title="Clear"><X size={12} /></button>
+                          </span>
+                        ) : (
+                          <button className="btn btn-sm btn-secondary" onClick={() => handleBatchAssetSelect(bi, "poster")}><Upload size={12} /> Select</button>
+                        )}
+                      </div>
+                    )}
+                    {mode === "social" && (
+                      <>
+                        <div className="bulk-asset-row" style={{ marginTop: 4 }}>
+                          <span className="asset-label" style={{ fontSize: 12 }}>Poster (9:16)</span>
+                          {b.poster ? (
+                            <span className="asset-file">
+                              <Image size={12} />
+                              <span className="asset-name">{fileName(b.poster)}</span>
+                              <button className="btn-icon-inline" onClick={() => handleBatchAssetClear(bi, "poster")} title="Clear"><X size={12} /></button>
+                            </span>
+                          ) : (
+                            <button className="btn btn-sm btn-secondary" onClick={() => handleBatchAssetSelect(bi, "poster")}><Upload size={12} /> Select</button>
+                          )}
+                        </div>
+                        <div className="bulk-asset-row" style={{ marginTop: 6 }}>
+                          <span className="asset-label" style={{ fontSize: 12 }}>YouTube outro</span>
+                          {b.outro_youtube ? (
+                            <span className="asset-file">
+                              <Film size={12} />
+                              <span className="asset-name">{fileName(b.outro_youtube)}</span>
+                              <button className="btn-icon-inline" onClick={() => handleBatchAssetClear(bi, "outro_youtube")} title="Clear"><X size={12} /></button>
+                            </span>
+                          ) : (
+                            <button className="btn btn-sm btn-secondary" onClick={() => handleBatchAssetSelect(bi, "outro_youtube")}><Upload size={12} /> Select</button>
+                          )}
+                        </div>
+                        <div className="bulk-asset-row" style={{ marginTop: 6 }}>
+                          <span className="asset-label" style={{ fontSize: 12 }}>Instagram outro</span>
+                          {b.outro_insta ? (
+                            <span className="asset-file">
+                              <Film size={12} />
+                              <span className="asset-name">{fileName(b.outro_insta)}</span>
+                              <button className="btn-icon-inline" onClick={() => handleBatchAssetClear(bi, "outro_insta")} title="Clear"><X size={12} /></button>
+                            </span>
+                          ) : (
+                            <button className="btn btn-sm btn-secondary" onClick={() => handleBatchAssetSelect(bi, "outro_insta")}><Upload size={12} /> Select</button>
+                          )}
+                        </div>
+                      </>
+                    )}
+                    {(mode === "set1_media" || mode === "media") && (
+                      <>
+                        <div className="bulk-asset-row" style={{ marginTop: 4 }}>
+                          <span className="asset-label" style={{ fontSize: 12 }}>Title (right)</span>
+                          {(b as any).show_logo ? (
+                            <span className="asset-file">
+                              <Image size={12} />
+                              <span className="asset-name">{fileName((b as any).show_logo)}</span>
+                              <button className="btn-icon-inline" onClick={() => handleBatchAssetClear(bi, "show_logo")} title="Clear"><X size={12} /></button>
+                            </span>
+                          ) : (
+                            <button className="btn btn-sm btn-secondary" onClick={() => handleBatchAssetSelect(bi, "show_logo")}><Upload size={12} /> Select</button>
+                          )}
+                        </div>
+                        {Object.entries(FORMAT_LABELS).map(([fmt, label]) => {
+                          const p = b.posters?.[fmt];
+                          const o = b.outros?.[fmt];
+                          return (
+                            <div key={fmt} style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 6, flexWrap: "wrap" }}>
+                              <span className="asset-label" style={{ fontSize: 12, minWidth: 60 }}>{label}</span>
+                              {p ? (
+                                <span className="asset-file">
+                                  <Image size={12} />
+                                  <span className="asset-name">{fileName(p)}</span>
+                                  <button className="btn-icon-inline" onClick={() => handleBatchAssetClear(bi, `poster_${fmt}`)} title="Clear"><X size={12} /></button>
+                                </span>
+                              ) : (
+                                <button className="btn btn-sm btn-secondary" onClick={() => handleBatchAssetSelect(bi, `poster_${fmt}`)}><Upload size={12} /> Poster</button>
+                              )}
+                              {o ? (
+                                <span className="asset-file">
+                                  <Film size={12} />
+                                  <span className="asset-name">{fileName(o)}</span>
+                                  <button className="btn-icon-inline" onClick={() => handleBatchAssetClear(bi, `outro_${fmt}`)} title="Clear"><X size={12} /></button>
+                                </span>
+                              ) : (
+                                <button className="btn btn-sm btn-secondary" onClick={() => handleBatchAssetSelect(bi, `outro_${fmt}`)}><Upload size={12} /> Outro</button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           <div className="bulk-asset-group">
             <h4>Processing</h4>
             <div className="bulk-asset-row">
@@ -712,17 +929,50 @@ function WorkspaceDetail() {
                 <div className="toggle-knob" />
               </div>
             </div>
-            {mode === "platform" && (
+            <div className="bulk-asset-row" style={{ marginTop: 8 }}>
+              <span className="asset-label">Per-video assets</span>
+              <div onClick={handleTogglePerVideoPosters}
+                   className={`toggle ${(ws.per_video_posters ?? false) ? "on" : ""}`} style={{ cursor: "pointer" }}>
+                <div className="toggle-knob" />
+              </div>
+            </div>
+            <p className="text-muted text-sm" style={{ margin: "4px 0 0", fontSize: 11 }}>
+              {(ws.per_video_posters ?? false)
+                ? (mode === "set1_media" || mode === "media" ? "Pick posters, outros + title per video in Step 2"
+                   : mode === "social" ? "Pick poster + YouTube/Insta outros per video in Step 2"
+                   : "Pick a poster + title per video in Step 2")
+                : "Use workspace-level assets for all videos"}
+            </p>
+            {(mode === "set1_media" || mode === "social" || mode === "platform") && (
               <>
                 <div className="bulk-asset-row" style={{ marginTop: 8 }}>
-                  <span className="asset-label">Per-video posters</span>
-                  <div onClick={handleTogglePerVideoPosters}
-                       className={`toggle ${(ws.per_video_posters ?? false) ? "on" : ""}`} style={{ cursor: "pointer" }}>
+                  <span className="asset-label">Per-batch (every 3)</span>
+                  <div onClick={handleTogglePerBatchPosters}
+                       className={`toggle ${(ws.per_batch_posters ?? false) ? "on" : ""}`} style={{ cursor: "pointer" }}>
                     <div className="toggle-knob" />
                   </div>
                 </div>
                 <p className="text-muted text-sm" style={{ margin: "4px 0 0", fontSize: 11 }}>
-                  {(ws.per_video_posters ?? false) ? "Pick a poster per video in Step 2" : "Use workspace-level poster for all videos"}
+                  {(ws.per_batch_posters ?? false)
+                    ? "Every 3 videos share the same poster + outro (and grouped into Batch folders in download)"
+                    : "Videos 1–3, 4–6… won't share per-batch assets"}
+                </p>
+              </>
+            )}
+
+            {mode === "platform" && (
+              <>
+                <div className="bulk-asset-row" style={{ marginTop: 8 }}>
+                  <span className="asset-label">Add logos</span>
+                  <div onClick={handleToggleApplyLogos}
+                       className={`toggle ${(ws.apply_logos ?? true) ? "on" : ""}`} style={{ cursor: "pointer" }}>
+                    <div className="toggle-knob" />
+                  </div>
+                </div>
+                <p className="text-muted text-sm" style={{ margin: "4px 0 0", fontSize: 11 }}>
+                  {(ws.apply_logos ?? true)
+                    ? "Bullet + Title logos overlaid on the video"
+                    : "Skip logo overlay — clean video output"}
                 </p>
               </>
             )}
@@ -792,9 +1042,39 @@ function WorkspaceDetail() {
             return (
               <div key={vid.id} className={`bulk-video-card${outroApproved ? " outro-approved" : ""}`}>
                 <div className="bulk-video-card-header">
-                  <div className="srt-video-info">
+                  <div className="srt-video-info" style={{ alignItems: "center", flexWrap: "wrap" }}>
                     <Film size={16} />
                     <span className="video-name">{vid.filename}</span>
+                    {(() => {
+                      const valFor = (v: boolean | null | undefined) => v === true ? "on" : v === false ? "off" : "inherit";
+                      const wsTs = ws.trim_start ? "Yes" : "No";
+                      const wsTe = ws.trim_end ? "Yes" : "No";
+                      const selectStyle: React.CSSProperties = {
+                        fontSize: 11, padding: "2px 4px", borderRadius: 4,
+                        background: "#27272a", color: "#e4e4e7", border: "1px solid #3f3f46",
+                        marginLeft: 6, cursor: "pointer",
+                      };
+                      return (
+                        <>
+                          <label style={{ fontSize: 11, color: "#a1a1aa", marginLeft: 8 }}>Trim 2s:</label>
+                          <select style={selectStyle} value={valFor(vid.trim_start)}
+                                  onChange={(e) => handleSetVideoTrim(vid.id, "trim_start", e.target.value as any)}
+                                  title="Auto re-runs Step 1 to apply">
+                            <option value="inherit">WS ({wsTs})</option>
+                            <option value="on">Yes</option>
+                            <option value="off">No</option>
+                          </select>
+                          <label style={{ fontSize: 11, color: "#a1a1aa", marginLeft: 6 }}>Trim 4s:</label>
+                          <select style={selectStyle} value={valFor(vid.trim_end)}
+                                  onChange={(e) => handleSetVideoTrim(vid.id, "trim_end", e.target.value as any)}
+                                  title="Auto re-runs Step 1 to apply">
+                            <option value="inherit">WS ({wsTe})</option>
+                            <option value="on">Yes</option>
+                            <option value="off">No</option>
+                          </select>
+                        </>
+                      );
+                    })()}
                   </div>
                   <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
                     {isProc && (
@@ -923,6 +1203,97 @@ function WorkspaceDetail() {
                                 )}
                               </div>
                             </>
+                          )}
+
+                          {stage.key === "logos" && mode === "social" && (ws.per_video_posters ?? false) && (
+                            <div style={{ marginTop: 10, padding: "8px 10px", background: "rgba(99,102,241,0.06)", borderRadius: 6 }}>
+                              <div className="text-muted text-sm" style={{ fontSize: 11, marginBottom: 6 }}>Per-video poster + outros (falls back to workspace asset if empty)</div>
+                              <div className="bulk-asset-row" style={{ marginTop: 4 }}>
+                                <span className="asset-label" style={{ fontSize: 12 }}>Poster (9:16)</span>
+                                {vid.poster ? (
+                                  <span className="asset-file">
+                                    <Image size={12} />
+                                    <span className="asset-name">{fileName(vid.poster)}</span>
+                                    <button className="btn-icon-inline" onClick={() => handleVideoAssetClear(vid.id, "poster")} title="Clear"><X size={12} /></button>
+                                  </span>
+                                ) : (
+                                  <button className="btn btn-sm btn-secondary" onClick={() => handleVideoAssetSelect(vid.id, "poster")}><Upload size={12} /> Select</button>
+                                )}
+                              </div>
+                              <div className="bulk-asset-row" style={{ marginTop: 6 }}>
+                                <span className="asset-label" style={{ fontSize: 12 }}>YouTube outro</span>
+                                {vid.outro_youtube ? (
+                                  <span className="asset-file">
+                                    <Film size={12} />
+                                    <span className="asset-name">{fileName(vid.outro_youtube)}</span>
+                                    <button className="btn-icon-inline" onClick={() => handleVideoAssetClear(vid.id, "outro_youtube")} title="Clear"><X size={12} /></button>
+                                  </span>
+                                ) : (
+                                  <button className="btn btn-sm btn-secondary" onClick={() => handleVideoAssetSelect(vid.id, "outro_youtube")}><Upload size={12} /> Select</button>
+                                )}
+                              </div>
+                              <div className="bulk-asset-row" style={{ marginTop: 6 }}>
+                                <span className="asset-label" style={{ fontSize: 12 }}>Instagram outro</span>
+                                {vid.outro_insta ? (
+                                  <span className="asset-file">
+                                    <Film size={12} />
+                                    <span className="asset-name">{fileName(vid.outro_insta)}</span>
+                                    <button className="btn-icon-inline" onClick={() => handleVideoAssetClear(vid.id, "outro_insta")} title="Clear"><X size={12} /></button>
+                                  </span>
+                                ) : (
+                                  <button className="btn btn-sm btn-secondary" onClick={() => handleVideoAssetSelect(vid.id, "outro_insta")}><Upload size={12} /> Select</button>
+                                )}
+                              </div>
+                            </div>
+                          )}
+
+                          {stage.key === "logos" && (mode === "set1_media" || mode === "media") && (ws.per_video_posters ?? false) && (
+                            <div style={{ marginTop: 10, padding: "8px 10px", background: "rgba(99,102,241,0.06)", borderRadius: 6 }}>
+                              <div className="text-muted text-sm" style={{ fontSize: 11, marginBottom: 6 }}>Per-video assets (falls back to workspace asset if empty)</div>
+                              <div className="bulk-asset-row" style={{ marginTop: 4 }}>
+                                <span className="asset-label" style={{ fontSize: 12 }}>Title (right)</span>
+                                {vid.show_logo ? (
+                                  <span className="asset-file">
+                                    <Image size={12} />
+                                    <span className="asset-name">{fileName(vid.show_logo)}</span>
+                                    <button className="btn-icon-inline" onClick={() => handleVideoAssetClear(vid.id, "show_logo")} title="Clear"><X size={12} /></button>
+                                  </span>
+                                ) : (
+                                  <button className="btn btn-sm btn-secondary" onClick={() => handleVideoAssetSelect(vid.id, "show_logo")}><Upload size={12} /> Select</button>
+                                )}
+                              </div>
+                              {Object.entries(FORMAT_LABELS).map(([fmt, label]) => {
+                                const p = vid.posters?.[fmt];
+                                const o = vid.outros?.[fmt];
+                                return (
+                                  <div key={fmt} style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 6, flexWrap: "wrap" }}>
+                                    <span className="asset-label" style={{ fontSize: 12, minWidth: 60 }}>{label}</span>
+                                    {p ? (
+                                      <span className="asset-file">
+                                        <Image size={12} />
+                                        <span className="asset-name">{fileName(p)}</span>
+                                        <button className="btn-icon-inline" onClick={() => handleVideoAssetClear(vid.id, `poster_${fmt}`)} title="Clear"><X size={12} /></button>
+                                      </span>
+                                    ) : (
+                                      <button className="btn btn-sm btn-secondary" onClick={() => handleVideoAssetSelect(vid.id, `poster_${fmt}`)}>
+                                        <Upload size={12} /> Poster
+                                      </button>
+                                    )}
+                                    {o ? (
+                                      <span className="asset-file">
+                                        <Film size={12} />
+                                        <span className="asset-name">{fileName(o)}</span>
+                                        <button className="btn-icon-inline" onClick={() => handleVideoAssetClear(vid.id, `outro_${fmt}`)} title="Clear"><X size={12} /></button>
+                                      </span>
+                                    ) : (
+                                      <button className="btn btn-sm btn-secondary" onClick={() => handleVideoAssetSelect(vid.id, `outro_${fmt}`)}>
+                                        <Upload size={12} /> Outro
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
                           )}
                         </div>
                         <div className="bulk-stage-actions">

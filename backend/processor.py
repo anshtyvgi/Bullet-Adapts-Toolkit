@@ -234,10 +234,12 @@ def _escape_ass_path(path: str) -> str:
 
 
 def _escape_filter_path(path: str) -> str:
-    """Escape a file path for use inside FFmpeg filter args (sendcmd, etc.).
-    Uses forward slashes (FFmpeg accepts these on Windows) and escapes ':'.
+    """Wrap a file path in single quotes for safe use in FFmpeg filter args.
+    Single quotes preserve colons, commas, and other special chars literally.
+    Forward slashes work on Windows.
     """
-    return path.replace("\\", "/").replace(":", "\\:")
+    fwd = path.replace("\\", "/").replace("'", r"'\''")
+    return f"'{fwd}'"
 
 
 # ---------------------------------------------------------------------------
