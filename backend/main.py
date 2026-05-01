@@ -1231,21 +1231,34 @@ async def bulk_update_settings(ws_id: str, body: dict) -> dict:
         data["trim_start"] = bool(body["trim_start"])
     if "trim_end" in body:
         data["trim_end"] = bool(body["trim_end"])
+    if "trim_start_sec" in body:
+        try:
+            data["trim_start_sec"] = max(0.0, min(10.0, float(body["trim_start_sec"])))
+        except (TypeError, ValueError):
+            pass
+    if "trim_end_sec" in body:
+        try:
+            data["trim_end_sec"] = max(0.0, min(10.0, float(body["trim_end_sec"])))
+        except (TypeError, ValueError):
+            pass
     if "per_video_posters" in body:
         data["per_video_posters"] = bool(body["per_video_posters"])
     if "per_batch_posters" in body:
         data["per_batch_posters"] = bool(body["per_batch_posters"])
     if "apply_logos" in body:
         data["apply_logos"] = bool(body["apply_logos"])
+    if "auto_approve" in body:
+        data["auto_approve"] = bool(body["auto_approve"])
     _save_bulk_ws(ws_id, data)
     return {
         "face_track": data.get("face_track", True),
         "mode": data.get("mode", "media"),
-        "trim_start": data.get("trim_start", False),
-        "trim_end": data.get("trim_end", False),
+        "trim_start_sec": data.get("trim_start_sec", 2.0 if data.get("trim_start") else 0.0),
+        "trim_end_sec": data.get("trim_end_sec", 4.0 if data.get("trim_end") else 0.0),
         "per_video_posters": data.get("per_video_posters", False),
         "per_batch_posters": data.get("per_batch_posters", False),
         "apply_logos": data.get("apply_logos", True),
+        "auto_approve": data.get("auto_approve", False),
     }
 
 
@@ -1266,20 +1279,60 @@ def _parse_video_asset_type(type: str) -> tuple[str, str | None]:
 
 @app.post("/bulk/{ws_id}/video-trim/{video_id}")
 async def bulk_set_video_trim(ws_id: str, video_id: str, body: dict) -> dict:
-    """Set per-video trim overrides. Values: true, false, or null (inherit)."""
+    """Set per-video trim overrides. *_sec: float seconds (0-10), or null = inherit."""
     data = _load_bulk_ws(ws_id)
     if video_id not in data.get("videos", {}):
         raise HTTPException(status_code=404, detail="Video not found")
     v = data["videos"][video_id]
+    for key in ("trim_start_sec", "trim_end_sec"):
+        if key in body:
+            val = body[key]
+            if val is None:
+                v[key] = None
+            else:
+                try:
+                    v[key] = max(0.0, min(10.0, float(val)))
+                except (TypeError, ValueError):
+                    pass
+    # Legacy bool key still accepted for backward compat
     for key in ("trim_start", "trim_end"):
         if key in body:
             val = body[key]
             v[key] = bool(val) if val is not None else None
     _save_bulk_ws(ws_id, data)
     return {
-        "trim_start": v.get("trim_start"),
-        "trim_end": v.get("trim_end"),
+        "trim_start_sec": v.get("trim_start_sec"),
+        "trim_end_sec": v.get("trim_end_sec"),
     }
+
+
+def _ws_trim_sec(data: dict, key: str) -> float:
+    """Get workspace trim seconds with legacy bool fallback. key: trim_start | trim_end."""
+    sec = data.get(f"{key}_sec")
+    if sec is not None:
+        try:
+            return max(0.0, min(10.0, float(sec)))
+        except (TypeError, ValueError):
+            pass
+    if data.get(key):
+        return 2.0 if key == "trim_start" else 4.0
+    return 0.0
+
+
+def _video_trim_sec(vinfo: dict, ws_data: dict, key: str) -> float:
+    """Per-video trim in seconds with workspace + legacy fallback. 0 = no trim."""
+    v_sec = vinfo.get(f"{key}_sec")
+    if v_sec is not None:
+        try:
+            return max(0.0, min(10.0, float(v_sec)))
+        except (TypeError, ValueError):
+            pass
+    legacy = vinfo.get(key)
+    if legacy is True:
+        return 2.0 if key == "trim_start" else 4.0
+    if legacy is False:
+        return 0.0
+    return _ws_trim_sec(ws_data, key)
 
 
 @app.post("/bulk/{ws_id}/video-asset/{video_id}")
@@ -1685,21 +1738,19 @@ async def _stage_adapt(ws_id: str, vid: str, video_path: str, data: dict) -> Non
     key = (ws_id, vid)
     face_track = data.get("face_track", True)
     mode = data.get("mode", "media")
-    # Per-video override: None means inherit workspace setting
+    # Per-video override with workspace fallback (in seconds, 0 = no trim)
     vinfo = data.get("videos", {}).get(vid, {})
-    v_ts = vinfo.get("trim_start")
-    v_te = vinfo.get("trim_end")
-    trim_start = v_ts if v_ts is not None else data.get("trim_start", False)
-    trim_end = v_te if v_te is not None else data.get("trim_end", False)
+    trim_start_sec = _video_trim_sec(vinfo, data, "trim_start")
+    trim_end_sec = _video_trim_sec(vinfo, data, "trim_end")
 
     edit_path = video_path
 
-    # Optional: trim first 2s and/or last 4s (all modes)
-    if trim_start or trim_end:
+    # Optional: trim first/last seconds (all modes)
+    if trim_start_sec > 0 or trim_end_sec > 0:
         try:
             src_dur = processor_mod._get_duration(video_path)
-            start_off = 2.0 if trim_start else 0.0
-            end_time = src_dur - 4.0 if trim_end else src_dur
+            start_off = trim_start_sec
+            end_time = src_dur - trim_end_sec if trim_end_sec > 0 else src_dur
             if end_time > start_off + 0.1:
                 trimmed = str(work_base / "trimmed.mp4")
                 _set_status(ws_id, vid, "processing", "adapt", 0.05, [], "trim")
@@ -1779,6 +1830,19 @@ async def _stage_adapt(ws_id: str, vid: str, video_path: str, data: dict) -> Non
         "state": "awaiting_approval", "stage": "adapt",
         "progress": 1.0, "done_formats": done,
     }
+    await _maybe_auto_approve(ws_id, vid, "adapt", data)
+
+
+async def _maybe_auto_approve(ws_id: str, vid: str, stage: str, data: dict) -> None:
+    """If workspace has auto_approve on, mark stage approved and start next stage."""
+    if not data.get("auto_approve", False):
+        return
+    _approval_path(ws_id, vid, stage).write_text("approved")
+    bulk_status.setdefault(ws_id, {}).setdefault(vid, {})
+    bulk_status[ws_id][vid]["state"] = "approved"
+    next_stage = {"adapt": "logos", "logos": "outro"}.get(stage)
+    if next_stage:
+        await _auto_run_stage(ws_id, vid, next_stage)
 
 
 def _set_status(ws_id: str, vid: str, state: str, stage: str,
@@ -1799,7 +1863,7 @@ async def _stage_logos(ws_id: str, vid: str, data: dict) -> None:
     bullet = None if not apply_logos else data.get("bullet_logo")
     show = None if not apply_logos else data.get("show_logo")
     # Per-batch override (lower priority than per-video)
-    if per_batch and mode in ("platform", "set1_media", "media"):
+    if per_batch and mode in ("platform", "set1_media", "media", "social"):
         video_ids = list(data.get("videos", {}).keys())
         if vid in video_ids:
             bi = video_ids.index(vid) // BATCH_SIZE
@@ -1809,7 +1873,7 @@ async def _stage_logos(ws_id: str, vid: str, data: dict) -> None:
                 if bshow:
                     show = bshow
     # Per-video override (highest priority)
-    if per_video and mode in ("platform", "set1_media", "media"):
+    if per_video and mode in ("platform", "set1_media", "media", "social"):
         video_show = data.get("videos", {}).get(vid, {}).get("show_logo")
         if video_show:
             show = video_show
@@ -1855,6 +1919,7 @@ async def _stage_logos(ws_id: str, vid: str, data: dict) -> None:
         "state": "awaiting_approval", "stage": "logos",
         "progress": 1.0, "done_formats": done,
     }
+    await _maybe_auto_approve(ws_id, vid, "logos", data)
 
 
 async def _stage_outro(ws_id: str, vid: str, data: dict) -> None:

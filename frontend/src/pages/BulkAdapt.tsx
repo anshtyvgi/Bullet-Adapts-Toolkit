@@ -40,6 +40,8 @@ interface Video {
   outros?: Record<string, string | null>;
   trim_start?: boolean | null;
   trim_end?: boolean | null;
+  trim_start_sec?: number | null;
+  trim_end_sec?: number | null;
   stages?: {
     adapt: StageInfo;
     logos: StageInfo;
@@ -63,9 +65,12 @@ interface BulkWs {
   face_track?: boolean;
   trim_start?: boolean;
   trim_end?: boolean;
+  trim_start_sec?: number;
+  trim_end_sec?: number;
   per_video_posters?: boolean;
   per_batch_posters?: boolean;
   apply_logos?: boolean;
+  auto_approve?: boolean;
   batches?: Array<{
     poster?: string | null;
     outro_youtube?: string | null;
@@ -433,22 +438,23 @@ function WorkspaceDetail() {
     loadWs();
   };
 
-  const handleToggleTrimStart = async () => {
-    if (!wsId || !ws) return;
-    const newVal = !(ws.trim_start ?? false);
+  const wsTrimStartSec = ws?.trim_start_sec ?? (ws?.trim_start ? 2.0 : 0.0);
+  const wsTrimEndSec = ws?.trim_end_sec ?? (ws?.trim_end ? 4.0 : 0.0);
+
+  const handleSetTrimStartSec = async (sec: number) => {
+    if (!wsId) return;
     await fetch(`${API}/bulk/${wsId}/settings`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ trim_start: newVal }),
+      body: JSON.stringify({ trim_start_sec: sec }),
     });
     loadWs();
   };
 
-  const handleToggleTrimEnd = async () => {
-    if (!wsId || !ws) return;
-    const newVal = !(ws.trim_end ?? false);
+  const handleSetTrimEndSec = async (sec: number) => {
+    if (!wsId) return;
     await fetch(`${API}/bulk/${wsId}/settings`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ trim_end: newVal }),
+      body: JSON.stringify({ trim_end_sec: sec }),
     });
     loadWs();
   };
@@ -483,6 +489,16 @@ function WorkspaceDetail() {
     loadWs();
   };
 
+  const handleToggleAutoApprove = async () => {
+    if (!wsId || !ws) return;
+    const newVal = !(ws.auto_approve ?? false);
+    await fetch(`${API}/bulk/${wsId}/settings`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ auto_approve: newVal }),
+    });
+    loadWs();
+  };
+
   const pendingBatchAsset = useRef<{ batch: number; type: string } | null>(null);
   const batchAssetInputRef = useRef<HTMLInputElement>(null);
   const handleBatchAssetSelect = (batch: number, type: string) => {
@@ -507,12 +523,11 @@ function WorkspaceDetail() {
     loadWs();
   };
 
-  const handleSetVideoTrim = async (vid: string, key: "trim_start" | "trim_end", value: "inherit" | "on" | "off") => {
+  const handleSetVideoTrimSec = async (vid: string, key: "trim_start_sec" | "trim_end_sec", value: number | null) => {
     if (!wsId) return;
-    const next = value === "inherit" ? null : value === "on";
     await fetch(`${API}/bulk/${wsId}/video-trim/${vid}`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ [key]: next }),
+      body: JSON.stringify({ [key]: value }),
     });
     // Auto-rerun Adapt so the new trim setting takes effect immediately
     await fetch(`${API}/bulk/${wsId}/redo-stage/${vid}/adapt`, { method: "POST" });
@@ -578,7 +593,7 @@ function WorkspaceDetail() {
         <button className="btn btn-ghost" onClick={() => navigate(basePath)}><ArrowLeft size={18} /> Workspaces</button>
         <div className="page-header-title">
           <h1>{ws.name} <span className="mode-badge">{mode.toUpperCase()}</span></h1>
-          <p className="text-muted">{videos.length} video{videos.length !== 1 ? "s" : ""}  •  {(mode === "media" || mode === "set1_media") ? `${outroCount}/4 outros` : mode === "social" ? `${[ws.outro_youtube, ws.outro_insta].filter(Boolean).length}/2 outros` : `${outroCount > 0 ? "1" : "0"}/1 outro`}  •  {[ws.bullet_logo, ws.show_logo].filter(Boolean).length}/2 logos</p>
+          <p className="text-muted">{videos.length} video{videos.length !== 1 ? "s" : ""}  •  {(mode === "media" || mode === "set1_media") ? `${outroCount}/4 outros` : mode === "social" ? `${[ws.outro_youtube, ws.outro_insta].filter(Boolean).length}/2 outros` : `${outroCount > 0 ? "1" : "0"}/1 outro`}{mode !== "platform" ? `  •  ${[ws.bullet_logo, ws.show_logo].filter(Boolean).length}/2 logos` : ""}</p>
         </div>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           <button className="btn btn-secondary btn-sm" onClick={() => setShowSettings(!showSettings)}>
@@ -595,6 +610,14 @@ function WorkspaceDetail() {
           </button>
           <button className="btn btn-primary btn-sm" onClick={handleApproveAll} title="Approve every stage with outputs across all videos">
             <ThumbsUp size={14} /> Approve All
+          </button>
+          <button
+            className={`btn btn-sm ${ws.auto_approve ? "btn-primary" : "btn-secondary"}`}
+            onClick={handleToggleAutoApprove}
+            title="When ON, every stage auto-approves and runs the next without your input"
+            style={ws.auto_approve ? { background: "#22c55e", borderColor: "#22c55e" } : undefined}
+          >
+            <CheckCircle2 size={14} /> Auto-approve {ws.auto_approve ? "ON" : "OFF"}
           </button>
           {mode === "merge" && (
             <button className="btn btn-primary btn-sm" onClick={handleMerge} disabled={merging || !anyDone} title="Concatenate all video outputs into one file per format">
@@ -620,41 +643,43 @@ function WorkspaceDetail() {
       {/* Assets Panel */}
       {showSettings && (
         <div className="bulk-assets-panel">
-          <div className="bulk-asset-group">
-            <h4>Logos</h4>
-            <div className="bulk-asset-row">
-              <span className="asset-label">Bullet (left)</span>
-              {ws.bullet_logo ? (
-                <span className="asset-file">
-                  <Image size={12} />
-                  <span className="asset-name">{fileName(ws.bullet_logo)}</span>
-                  <button className="btn-icon-inline" onClick={() => handleAssetClear("bullet_logo")} title="Clear">
-                    <X size={12} />
+          {mode !== "platform" && (
+            <div className="bulk-asset-group">
+              <h4>Logos</h4>
+              <div className="bulk-asset-row">
+                <span className="asset-label">Bullet (left)</span>
+                {ws.bullet_logo ? (
+                  <span className="asset-file">
+                    <Image size={12} />
+                    <span className="asset-name">{fileName(ws.bullet_logo)}</span>
+                    <button className="btn-icon-inline" onClick={() => handleAssetClear("bullet_logo")} title="Clear">
+                      <X size={12} />
+                    </button>
+                  </span>
+                ) : (
+                  <button className="btn btn-sm btn-secondary" onClick={() => handleAssetSelect("bullet_logo")}>
+                    <Upload size={12} /> Select
                   </button>
-                </span>
-              ) : (
-                <button className="btn btn-sm btn-secondary" onClick={() => handleAssetSelect("bullet_logo")}>
-                  <Upload size={12} /> Select
-                </button>
-              )}
-            </div>
-            <div className="bulk-asset-row">
-              <span className="asset-label">Title (right)</span>
-              {ws.show_logo ? (
-                <span className="asset-file">
-                  <Image size={12} />
-                  <span className="asset-name">{fileName(ws.show_logo)}</span>
-                  <button className="btn-icon-inline" onClick={() => handleAssetClear("show_logo")} title="Clear">
-                    <X size={12} />
+                )}
+              </div>
+              <div className="bulk-asset-row">
+                <span className="asset-label">Title (right)</span>
+                {ws.show_logo ? (
+                  <span className="asset-file">
+                    <Image size={12} />
+                    <span className="asset-name">{fileName(ws.show_logo)}</span>
+                    <button className="btn-icon-inline" onClick={() => handleAssetClear("show_logo")} title="Clear">
+                      <X size={12} />
+                    </button>
+                  </span>
+                ) : (
+                  <button className="btn btn-sm btn-secondary" onClick={() => handleAssetSelect("show_logo")}>
+                    <Upload size={12} /> Select
                   </button>
-                </span>
-              ) : (
-                <button className="btn btn-sm btn-secondary" onClick={() => handleAssetSelect("show_logo")}>
-                  <Upload size={12} /> Select
-                </button>
-              )}
+                )}
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Intros — Social only (9:16) */}
           {mode === "social" && (
@@ -816,6 +841,18 @@ function WorkspaceDetail() {
                     {mode === "social" && (
                       <>
                         <div className="bulk-asset-row" style={{ marginTop: 4 }}>
+                          <span className="asset-label" style={{ fontSize: 12 }}>Title (right)</span>
+                          {(b as any).show_logo ? (
+                            <span className="asset-file">
+                              <Image size={12} />
+                              <span className="asset-name">{fileName((b as any).show_logo)}</span>
+                              <button className="btn-icon-inline" onClick={() => handleBatchAssetClear(bi, "show_logo")} title="Clear"><X size={12} /></button>
+                            </span>
+                          ) : (
+                            <button className="btn btn-sm btn-secondary" onClick={() => handleBatchAssetSelect(bi, "show_logo")}><Upload size={12} /> Select</button>
+                          )}
+                        </div>
+                        <div className="bulk-asset-row" style={{ marginTop: 6 }}>
                           <span className="asset-label" style={{ fontSize: 12 }}>Poster (9:16)</span>
                           {b.poster ? (
                             <span className="asset-file">
@@ -853,7 +890,7 @@ function WorkspaceDetail() {
                         </div>
                       </>
                     )}
-                    {(mode === "set1_media" || mode === "media") && (
+                    {mode === "set1_media" && (
                       <>
                         <div className="bulk-asset-row" style={{ marginTop: 4 }}>
                           <span className="asset-label" style={{ fontSize: 12 }}>Title (right)</span>
@@ -916,18 +953,18 @@ function WorkspaceDetail() {
             </p>
 
             <div className="bulk-asset-row" style={{ marginTop: 12 }}>
-              <span className="asset-label">Trim first 2s</span>
-              <div onClick={handleToggleTrimStart}
-                   className={`toggle ${(ws.trim_start ?? false) ? "on" : ""}`} style={{ cursor: "pointer" }}>
-                <div className="toggle-knob" />
-              </div>
+              <span className="asset-label">Trim first {wsTrimStartSec}s</span>
+              <input type="range" min={0} max={10} step={0.5}
+                     value={wsTrimStartSec}
+                     onChange={(e) => handleSetTrimStartSec(parseFloat(e.target.value))}
+                     style={{ width: 120 }} />
             </div>
             <div className="bulk-asset-row" style={{ marginTop: 8 }}>
-              <span className="asset-label">Trim last 4s</span>
-              <div onClick={handleToggleTrimEnd}
-                   className={`toggle ${(ws.trim_end ?? false) ? "on" : ""}`} style={{ cursor: "pointer" }}>
-                <div className="toggle-knob" />
-              </div>
+              <span className="asset-label">Trim last {wsTrimEndSec}s</span>
+              <input type="range" min={0} max={10} step={0.5}
+                     value={wsTrimEndSec}
+                     onChange={(e) => handleSetTrimEndSec(parseFloat(e.target.value))}
+                     style={{ width: 120 }} />
             </div>
             <div className="bulk-asset-row" style={{ marginTop: 8 }}>
               <span className="asset-label">Per-video assets</span>
@@ -960,22 +997,6 @@ function WorkspaceDetail() {
               </>
             )}
 
-            {mode === "platform" && (
-              <>
-                <div className="bulk-asset-row" style={{ marginTop: 8 }}>
-                  <span className="asset-label">Add logos</span>
-                  <div onClick={handleToggleApplyLogos}
-                       className={`toggle ${(ws.apply_logos ?? true) ? "on" : ""}`} style={{ cursor: "pointer" }}>
-                    <div className="toggle-knob" />
-                  </div>
-                </div>
-                <p className="text-muted text-sm" style={{ margin: "4px 0 0", fontSize: 11 }}>
-                  {(ws.apply_logos ?? true)
-                    ? "Bullet + Title logos overlaid on the video"
-                    : "Skip logo overlay — clean video output"}
-                </p>
-              </>
-            )}
           </div>
         </div>
       )}
@@ -1046,32 +1067,45 @@ function WorkspaceDetail() {
                     <Film size={16} />
                     <span className="video-name">{vid.filename}</span>
                     {(() => {
-                      const valFor = (v: boolean | null | undefined) => v === true ? "on" : v === false ? "off" : "inherit";
-                      const wsTs = ws.trim_start ? "Yes" : "No";
-                      const wsTe = ws.trim_end ? "Yes" : "No";
-                      const selectStyle: React.CSSProperties = {
-                        fontSize: 11, padding: "2px 4px", borderRadius: 4,
+                      const vTs = vid.trim_start_sec;
+                      const vTe = vid.trim_end_sec;
+                      const inputStyle: React.CSSProperties = {
+                        fontSize: 11, padding: "2px 4px", borderRadius: 4, width: 50,
                         background: "#27272a", color: "#e4e4e7", border: "1px solid #3f3f46",
-                        marginLeft: 6, cursor: "pointer",
+                        marginLeft: 4,
+                      };
+                      const labelStyle: React.CSSProperties = { fontSize: 11, color: "#a1a1aa", marginLeft: 8 };
+                      const clearBtn: React.CSSProperties = {
+                        fontSize: 9, padding: "1px 4px", marginLeft: 2,
+                        background: "transparent", border: "1px solid #3f3f46", color: "#a1a1aa",
+                        cursor: "pointer", borderRadius: 3,
                       };
                       return (
                         <>
-                          <label style={{ fontSize: 11, color: "#a1a1aa", marginLeft: 8 }}>Trim 2s:</label>
-                          <select style={selectStyle} value={valFor(vid.trim_start)}
-                                  onChange={(e) => handleSetVideoTrim(vid.id, "trim_start", e.target.value as any)}
-                                  title="Auto re-runs Step 1 to apply">
-                            <option value="inherit">WS ({wsTs})</option>
-                            <option value="on">Yes</option>
-                            <option value="off">No</option>
-                          </select>
-                          <label style={{ fontSize: 11, color: "#a1a1aa", marginLeft: 6 }}>Trim 4s:</label>
-                          <select style={selectStyle} value={valFor(vid.trim_end)}
-                                  onChange={(e) => handleSetVideoTrim(vid.id, "trim_end", e.target.value as any)}
-                                  title="Auto re-runs Step 1 to apply">
-                            <option value="inherit">WS ({wsTe})</option>
-                            <option value="on">Yes</option>
-                            <option value="off">No</option>
-                          </select>
+                          <label style={labelStyle}>1st trim:</label>
+                          <input type="number" min={0} max={10} step={0.5} style={inputStyle}
+                                 value={vTs ?? ""} placeholder={`WS ${wsTrimStartSec}`}
+                                 onChange={(e) => {
+                                   const v = e.target.value === "" ? null : parseFloat(e.target.value);
+                                   handleSetVideoTrimSec(vid.id, "trim_start_sec", v);
+                                 }}
+                                 title="Override workspace setting (blank = inherit). Auto re-runs Step 1." />
+                          {vTs != null && (
+                            <button style={clearBtn} title="Reset to workspace default"
+                                    onClick={() => handleSetVideoTrimSec(vid.id, "trim_start_sec", null)}>×</button>
+                          )}
+                          <label style={labelStyle}>Last trim:</label>
+                          <input type="number" min={0} max={10} step={0.5} style={inputStyle}
+                                 value={vTe ?? ""} placeholder={`WS ${wsTrimEndSec}`}
+                                 onChange={(e) => {
+                                   const v = e.target.value === "" ? null : parseFloat(e.target.value);
+                                   handleSetVideoTrimSec(vid.id, "trim_end_sec", v);
+                                 }}
+                                 title="Override workspace setting (blank = inherit). Auto re-runs Step 1." />
+                          {vTe != null && (
+                            <button style={clearBtn} title="Reset to workspace default"
+                                    onClick={() => handleSetVideoTrimSec(vid.id, "trim_end_sec", null)}>×</button>
+                          )}
                         </>
                       );
                     })()}
@@ -1175,20 +1209,6 @@ function WorkspaceDetail() {
                           {stage.key === "logos" && mode === "platform" && (ws.per_video_posters ?? false) && (
                             <>
                               <div className="bulk-asset-row" style={{ marginTop: 10 }}>
-                                <span className="asset-label" style={{ fontSize: 12 }}>Title (right)</span>
-                                {vid.show_logo ? (
-                                  <span className="asset-file">
-                                    <Image size={12} />
-                                    <span className="asset-name">{fileName(vid.show_logo)}</span>
-                                    <button className="btn-icon-inline" onClick={() => handleVideoAssetClear(vid.id, "show_logo")} title="Clear"><X size={12} /></button>
-                                  </span>
-                                ) : (
-                                  <button className="btn btn-sm btn-secondary" onClick={() => handleVideoAssetSelect(vid.id, "show_logo")}>
-                                    <Upload size={12} /> Select
-                                  </button>
-                                )}
-                              </div>
-                              <div className="bulk-asset-row" style={{ marginTop: 8 }}>
                                 <span className="asset-label" style={{ fontSize: 12 }}>Poster (9:16)</span>
                                 {vid.poster ? (
                                   <span className="asset-file">
@@ -1207,8 +1227,20 @@ function WorkspaceDetail() {
 
                           {stage.key === "logos" && mode === "social" && (ws.per_video_posters ?? false) && (
                             <div style={{ marginTop: 10, padding: "8px 10px", background: "rgba(99,102,241,0.06)", borderRadius: 6 }}>
-                              <div className="text-muted text-sm" style={{ fontSize: 11, marginBottom: 6 }}>Per-video poster + outros (falls back to workspace asset if empty)</div>
+                              <div className="text-muted text-sm" style={{ fontSize: 11, marginBottom: 6 }}>Per-video assets (falls back to workspace asset if empty)</div>
                               <div className="bulk-asset-row" style={{ marginTop: 4 }}>
+                                <span className="asset-label" style={{ fontSize: 12 }}>Title (right)</span>
+                                {vid.show_logo ? (
+                                  <span className="asset-file">
+                                    <Image size={12} />
+                                    <span className="asset-name">{fileName(vid.show_logo)}</span>
+                                    <button className="btn-icon-inline" onClick={() => handleVideoAssetClear(vid.id, "show_logo")} title="Clear"><X size={12} /></button>
+                                  </span>
+                                ) : (
+                                  <button className="btn btn-sm btn-secondary" onClick={() => handleVideoAssetSelect(vid.id, "show_logo")}><Upload size={12} /> Select</button>
+                                )}
+                              </div>
+                              <div className="bulk-asset-row" style={{ marginTop: 6 }}>
                                 <span className="asset-label" style={{ fontSize: 12 }}>Poster (9:16)</span>
                                 {vid.poster ? (
                                   <span className="asset-file">
